@@ -25,8 +25,8 @@ A comprehensive authentication and licensing system with support for license key
 
 1. Clone the repository:
 ```bash
-git clone <repository-url>
-cd server
+git clone https://github.com/arcwiser/enauth.git
+cd enauth
 ```
 
 2. Install dependencies:
@@ -56,6 +56,14 @@ python main.py
 5. Access the admin panel:
 ```
 http://localhost:8080/panel/
+```
+
+### Running the Test Suite
+
+Install the application dependencies, then run the maintained unit and integration tests from the repository root:
+
+```bash
+python -m unittest discover -s tests -v
 ```
 
 ## Self-Hosting Guide
