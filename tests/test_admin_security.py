@@ -80,6 +80,36 @@ class AdminSecurityTests(unittest.IsolatedAsyncioTestCase):
             await db.commit()
         return user_id, secret
 
+    async def test_configured_bootstrap_password_is_never_printed_or_logged(self):
+        configured_password = "ConfiguredSecret123!"
+        os.environ["ADMIN_PASSWORD"] = configured_password
+        main = importlib.import_module("main")
+
+        try:
+            with (
+                patch.object(main, "hash_password", return_value="stored-hash"),
+                patch("builtins.print") as printed,
+                self.assertLogs(main.app_log, level="INFO") as captured,
+            ):
+                await main.ensure_default_admin()
+        finally:
+            os.environ.pop("ADMIN_PASSWORD", None)
+
+        console_text = " ".join(
+            " ".join(str(arg) for arg in call.args) for call in printed.call_args_list
+        )
+        log_text = "\n".join(captured.output)
+        self.assertNotIn(configured_password, console_text)
+        self.assertNotIn(configured_password, log_text)
+        self.assertIn("using ADMIN_PASSWORD", log_text)
+
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT username,password_hash,role FROM admin_users WHERE username='admin'"
+            ) as cur:
+                created = await cur.fetchone()
+        self.assertEqual(created, ("admin", "stored-hash", "owner"))
+
     async def test_require_panel_owner_blocks_non_owner_admins(self):
         with self.assertRaises(HTTPException) as ctx:
             self.admin.require_panel_owner({"_source": "admin_users", "role": "admin"})

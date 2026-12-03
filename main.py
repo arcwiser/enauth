@@ -237,6 +237,7 @@ async def ensure_default_admin():
     import aiosqlite
     username = os.getenv("ADMIN_USERNAME", "admin")
     password = os.getenv("ADMIN_PASSWORD")
+    generated_password = not password
 
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT COUNT(*) FROM admin_users") as cur:
@@ -250,15 +251,28 @@ async def ensure_default_admin():
                 (generate_uid(), username, await asyncio.to_thread(hash_password, password), "owner"),
             )
             await db.commit()
-            
-            # Print the generated password prominently to the console, NOT to the log file.
-            print("\n" + "!"*80)
-            print(f"!!! DEFAULT ADMIN ACCOUNT CREATED !!!")
-            print(f"Username: {username}")
-            print(f"Password: {password}")
-            print(f"WARNING: PLEASE CHANGE THIS PASSWORD IMMEDIATELY UPON LOGIN!")
-            print("!"*80 + "\n")
-            app_log.info(f"Default admin account created for username '{username}'. Check terminal output for password.")
+
+            # A generated bootstrap password has no other delivery channel, so
+            # reveal it once on the attached console. Never echo an
+            # operator-supplied ADMIN_PASSWORD: container and platform stdout
+            # is commonly retained as logs.
+            if generated_password:
+                print("\n" + "!"*80)
+                print("!!! DEFAULT ADMIN ACCOUNT CREATED !!!")
+                print(f"Username: {username}")
+                print(f"Password: {password}")
+                print("WARNING: PLEASE CHANGE THIS PASSWORD IMMEDIATELY UPON LOGIN!")
+                print("!"*80 + "\n")
+                app_log.info(
+                    "Default admin account created for username '%s'. "
+                    "Check the attached console for the one-time generated password.",
+                    username,
+                )
+            else:
+                app_log.info(
+                    "Default admin account created for username '%s' using ADMIN_PASSWORD.",
+                    username,
+                )
 
 
 if __name__ == "__main__":

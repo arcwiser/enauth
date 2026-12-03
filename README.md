@@ -673,6 +673,8 @@ For issues and questions, please refer to the project documentation or contact t
 
 ### Unreleased
 
+- Stopped configured `ADMIN_PASSWORD` values from being echoed to retained
+  container or platform logs during first-run owner creation.
 - Added durable timed per-account lockouts for admin, reseller, portal, and SDK
   license authentication, closing distributed-IP credential-stuffing bypasses.
 - Replaced permanent portal/license lockouts with automatic recovery after the
