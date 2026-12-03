@@ -1,6 +1,6 @@
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
@@ -12,7 +12,7 @@ from utils.api_errors import (
     safe_unhandled_exception,
     safe_validation_exception,
 )
-from utils.crypto import verify_password_constant_time
+from utils.crypto import hash_password, verify_password_constant_time
 
 
 class LoginInput(BaseModel):
@@ -118,6 +118,14 @@ class ApiErrorSecurityTests(unittest.IsolatedAsyncioTestCase):
         with patch("utils.crypto.verify_password", return_value=False) as verify:
             self.assertFalse(verify_password_constant_time("attempt", None))
         verify.assert_called_once()
+
+    def test_oversized_passwords_fail_safely_without_reaching_bcrypt(self):
+        oversized = "\U0001f512" * 19  # 76 UTF-8 bytes, beyond bcrypt's 72-byte ceiling.
+        with patch("utils.crypto.verify_password", return_value=False) as verify:
+            self.assertFalse(verify_password_constant_time(oversized, "$2b$12$invalid"))
+        verify.assert_called_once_with("x" * 72, ANY)
+        with self.assertRaises(ValueError):
+            hash_password(oversized)
 
 
 if __name__ == "__main__":

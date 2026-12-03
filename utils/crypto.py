@@ -326,8 +326,11 @@ def generate_uid() -> str:
 
 def hash_password(password: str) -> str:
     import bcrypt
+    encoded = password.encode("utf-8")
+    if not encoded or len(encoded) > 72:
+        raise ValueError("Password must contain between 1 and 72 UTF-8 bytes")
     # Work factor 12 — ~300ms on modern hardware, impractical to brute-force
-    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(rounds=12)).decode("utf-8")
+    return bcrypt.hashpw(encoded, bcrypt.gensalt(rounds=12)).decode("utf-8")
 
 
 def verify_password(password: str, hashed: str) -> bool:
@@ -340,11 +343,18 @@ _DUMMY_PASSWORD_HASH = "$2b$12$sdzJF97gQQ/es0bk6xUQVOZNX7T/ldjKG.ISDc2b8TyeTHrI/
 
 def verify_password_constant_time(password: str, hashed: str | None) -> bool:
     """Always perform a bcrypt check so missing accounts do not create a timing oracle."""
+    try:
+        if len(password.encode("utf-8")) > 72:
+            verify_password("x" * 72, _DUMMY_PASSWORD_HASH)
+            return False
+    except (AttributeError, TypeError):
+        verify_password("x" * 72, _DUMMY_PASSWORD_HASH)
+        return False
     candidate = hashed or _DUMMY_PASSWORD_HASH
     try:
         valid = verify_password(password, candidate)
     except (TypeError, ValueError):
-        verify_password(password, _DUMMY_PASSWORD_HASH)
+        verify_password("x" * 72, _DUMMY_PASSWORD_HASH)
         return False
     return bool(hashed) and valid
 

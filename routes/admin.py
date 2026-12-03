@@ -25,7 +25,7 @@ from routes.client import limiter
 from utils.crypto import (
     generate_license_key, generate_app_secret,
     generate_session_token, generate_uid,
-    hash_password, verify_password, verify_password_constant_time,
+    hash_password, verify_password_constant_time,
     hash_license_key, mask_license_key, encrypt_license_key, display_license_key, encrypt_bytes,
     license_lookup_hashes, current_license_lookup_key_id,
 )
@@ -125,6 +125,8 @@ async def cleanup_runtime_state(db: aiosqlite.Connection):
     await db.commit()
 
 def validate_password_policy(password: str):
+    if len(password.encode("utf-8")) > 72:
+        raise HTTPException(400, "Password must be at most 72 UTF-8 bytes")
     if len(password) < 10:
         raise HTTPException(400, "Password must be at least 10 characters")
     if not re.search(r"[A-Za-z]", password):
@@ -133,6 +135,16 @@ def validate_password_policy(password: str):
         raise HTTPException(400, "Password must include at least one number")
     if not re.search(r"[^A-Za-z0-9]", password):
         raise HTTPException(400, "Password must include at least one special character")
+
+
+async def hash_password_nonblocking(password: str) -> str:
+    """Run intentionally expensive bcrypt work outside the async event loop."""
+    return await asyncio.to_thread(hash_password, password)
+
+
+async def verify_password_nonblocking(password: str, hashed: Optional[str]) -> bool:
+    """Preserve constant-time unknown-user checks without blocking other requests."""
+    return await asyncio.to_thread(verify_password_constant_time, password, hashed)
 
 
 async def require_admin(request: Request,
@@ -293,7 +305,7 @@ async def require_api_key(x_api_key: Optional[str] = Header(None),
             break
         # Backward-compatible verification for keys created before deterministic
         # hashes and prefixes were introduced. Successful use upgrades the row.
-        if stored_hash.startswith("$2") and verify_password(x_api_key, stored_hash):
+        if stored_hash.startswith("$2") and await verify_password_nonblocking(x_api_key, stored_hash):
             key = row
             await db.execute(
                 "UPDATE api_keys SET key_hash = ?, key_prefix = ? WHERE id = ?",
@@ -373,7 +385,7 @@ async def admin_login(response: Response, request: Request = None, body: LoginBo
         user = await cur.fetchone()
     # Security: use a constant-time generic error to prevent username enumeration.
     # An attacker must not be able to tell whether the username or password was wrong.
-    password_valid = verify_password_constant_time(
+    password_valid = await verify_password_nonblocking(
         body.password, user["password_hash"] if user else None
     )
     if not user or not password_valid:
@@ -1069,10 +1081,11 @@ async def create_reseller(body: CreateResellerBody, user=Depends(require_admin),
     password = body.password or f"{generate_uid()[:8]}!Aa1"
     validate_password_policy(password)
     rid = generate_uid()
+    password_hash = await hash_password_nonblocking(password)
     try:
         await db.execute(
             "INSERT INTO resellers (id, username, password_hash, owner_user_id) VALUES (?, ?, ?, ?)",
-            (rid, username, hash_password(password), owner_id),
+            (rid, username, password_hash, owner_id),
         )
         for product_id in body.product_ids:
             await db.execute(
@@ -1339,7 +1352,7 @@ async def revoke_reseller_pricing(reseller_id: str, pricing_point_id: str, user=
 async def reseller_signin(request: Request, body: LoginBody, db: aiosqlite.Connection = Depends(get_db)):
     async with db.execute("SELECT * FROM resellers WHERE username = ? AND is_active = 1", (body.username,)) as cur:
         reseller = await cur.fetchone()
-    password_valid = verify_password_constant_time(
+    password_valid = await verify_password_nonblocking(
         body.password, reseller["password_hash"] if reseller else None
     )
     if not reseller or not password_valid:
@@ -3957,10 +3970,11 @@ async def create_user(body: CreateUserBody, user=Depends(require_owner),
         if await cur.fetchone():
             raise HTTPException(409, "Username already taken")
     uid = generate_uid()
+    password_hash = await hash_password_nonblocking(body.password)
     try:
         await db.execute(
             "INSERT INTO admin_users (id, username, password_hash, role) VALUES (?,?,?,?)",
-            (uid, body.username, hash_password(body.password), body.role),
+            (uid, body.username, password_hash, body.role),
         )
         await db.commit()
     except aiosqlite.IntegrityError:
@@ -3980,7 +3994,8 @@ async def update_user(user_id: str, body: UpdateUserBody,
     updates, args = [], []
     if body.password:
         validate_password_policy(body.password)
-        updates.append("password_hash = ?"); args.append(hash_password(body.password))
+        updates.append("password_hash = ?")
+        args.append(await hash_password_nonblocking(body.password))
     if body.role and caller["role"] == "owner":
         updates.append("role = ?"); args.append(body.role)
     if body.theme is not None:
@@ -4052,6 +4067,8 @@ async def verify_password_reset(request: Request = None, body: PasswordResetVeri
     if datetime.now(timezone.utc) > expires_at:
         raise HTTPException(400, "Reset token expired")
 
+    new_password_hash = await hash_password_nonblocking(body.new_password)
+
     # Only one concurrent request may redeem a reset token.
     consumed = await db.execute(
         "UPDATE password_reset_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL AND expires_at > ?",
@@ -4064,7 +4081,7 @@ async def verify_password_reset(request: Request = None, body: PasswordResetVeri
     # Update password
     await db.execute(
         "UPDATE admin_users SET password_hash = ? WHERE id = ?",
-        (hash_password(body.new_password), reset_token["user_id"])
+        (new_password_hash, reset_token["user_id"])
     )
     await db.execute("DELETE FROM admin_sessions WHERE user_id = ?", (reset_token["user_id"],))
     await db.execute("DELETE FROM temp_2fa_sessions WHERE user_id = ?", (reset_token["user_id"],))
@@ -4793,9 +4810,10 @@ async def portal_register(request: Request = None, body: PortalRegisterBody = No
     if lic["client_username"]:
         raise HTTPException(400, "This license key is already registered to a user account")
 
+    password_hash = await hash_password_nonblocking(body.password)
     await db.execute(
         "UPDATE licenses SET client_username = ?, client_password_hash = ? WHERE id = ?",
-        (username, hash_password(body.password), lic["id"]),
+        (username, password_hash, lic["id"]),
     )
     await db.commit()
     return {"ok": True}
@@ -4824,7 +4842,7 @@ async def portal_login(request: Request = None, body: PortalLoginBody = None, db
         lic = await cur.fetchone()
 
     # Security: use a generic error to prevent username enumeration via portal.
-    password_valid = verify_password_constant_time(
+    password_valid = await verify_password_nonblocking(
         body.password, lic["client_password_hash"] if lic else None
     )
     if not lic:

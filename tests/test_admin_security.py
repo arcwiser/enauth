@@ -1,12 +1,15 @@
 import importlib
 import io
 import os
+import hashlib
 import shutil
 import sys
 import uuid
 import unittest
+import threading
 from pathlib import Path
 import logging
+from unittest.mock import patch
 
 import aiosqlite
 import pyotp
@@ -551,6 +554,49 @@ class AdminSecurityTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result["token"])
             async with db.execute("SELECT 1 FROM reseller_sessions WHERE token=?", (result["token"],)) as cur:
                 self.assertIsNotNone(await cur.fetchone())
+
+    async def test_password_work_runs_outside_async_event_loop(self):
+        event_loop_thread = threading.get_ident()
+        with patch.object(
+            self.admin, "verify_password_constant_time",
+            side_effect=lambda _password, _hash: threading.get_ident(),
+        ):
+            worker_thread = await self.admin.verify_password_nonblocking("attempt", None)
+        self.assertNotEqual(worker_thread, event_loop_thread)
+
+        with self.assertRaises(HTTPException) as too_long:
+            self.admin.validate_password_policy("\U0001f512" * 19)
+        self.assertEqual(too_long.exception.status_code, 400)
+
+    async def test_legacy_api_key_upgrade_is_nonblocking_and_oversize_safe(self):
+        user_id, _ = await self._create_admin_user(two_factor_enabled=0)
+        raw_key = "enauth_" + "a" * 43
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute(
+                """INSERT INTO api_keys(id,user_id,key_hash,key_prefix,name,scopes)
+                   VALUES('legacy-key',?,?,NULL,'Legacy','read')""",
+                (user_id, hash_password(raw_key)),
+            )
+            await db.commit()
+            authenticated = await self.admin.require_api_key(raw_key, db)
+            self.assertEqual(authenticated["id"], "legacy-key")
+            async with db.execute(
+                "SELECT key_hash,key_prefix FROM api_keys WHERE id='legacy-key'"
+            ) as cur:
+                upgraded = await cur.fetchone()
+            self.assertEqual(upgraded["key_hash"], hashlib.sha256(raw_key.encode()).hexdigest())
+            self.assertEqual(upgraded["key_prefix"], raw_key[:20])
+
+            await db.execute(
+                """INSERT INTO api_keys(id,user_id,key_hash,key_prefix,name,scopes)
+                   VALUES('other-legacy',?,?,NULL,'Other legacy','read')""",
+                (user_id, hash_password("enauth_" + "b" * 43)),
+            )
+            await db.commit()
+            with self.assertRaises(HTTPException) as oversized:
+                await self.admin.require_api_key("enauth_" + "x" * 100, db)
+            self.assertEqual(oversized.exception.status_code, 401)
 
     async def test_loader_publish_archives_previous_release(self):
         async with aiosqlite.connect(self.db_path) as db:

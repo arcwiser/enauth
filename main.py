@@ -247,7 +247,7 @@ async def ensure_default_admin():
                 password = "".join(secrets.choice(charset) for _ in range(18))
             await db.execute(
                 "INSERT INTO admin_users (id, username, password_hash, role) VALUES (?,?,?,?)",
-                (generate_uid(), username, hash_password(password), "owner"),
+                (generate_uid(), username, await asyncio.to_thread(hash_password, password), "owner"),
             )
             await db.commit()
             

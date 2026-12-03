@@ -671,6 +671,10 @@ For issues and questions, please refer to the project documentation or contact t
 
 ### Unreleased
 
+- Moved bcrypt hashing and verification off the async event loop across admin,
+  reseller, portal, password-reset, and legacy API-key authentication paths.
+- Enforced bcrypt's 72-byte password ceiling consistently, including multibyte
+  UTF-8 input, while retaining constant-time unknown-account failures.
 - Updated the Discord bot cryptography dependency out of a vulnerable release
   range identified by dependency auditing.
 - Added durable MFA attempt limits and account-level TOTP replay prevention so
