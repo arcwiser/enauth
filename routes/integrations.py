@@ -1929,7 +1929,7 @@ async def reseller_ledger(reseller_id: str, limit: int = 50, offset: int = 0,
     limit, offset = max(1, min(limit, 100)), max(0, offset)
     async with db.execute(
         """SELECT id,amount,reason,created_by,created_at FROM reseller_balance_ledger
-           WHERE reseller_id=? ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?""",
+           WHERE reseller_id=? ORDER BY created_at DESC,rowid DESC LIMIT ? OFFSET ?""",
         (reseller_id, limit, offset),
     ) as cur:
         return [dict(row) for row in await cur.fetchall()]

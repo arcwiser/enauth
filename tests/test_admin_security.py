@@ -237,6 +237,74 @@ class AdminSecurityTests(unittest.IsolatedAsyncioTestCase):
             async with db.execute("SELECT COUNT(*) FROM admin_sessions WHERE user_id=?", (user_id,)) as cur:
                 self.assertEqual((await cur.fetchone())[0], 1)
 
+    async def test_mfa_challenge_has_durable_attempt_limit(self):
+        user_id, secret = await self._create_admin_user(two_factor_enabled=1)
+        valid_code = pyotp.TOTP(secret).now()
+        invalid_code = "000001" if valid_code == "000000" else "000000"
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            token = await self.admin.create_temp_2fa_session(db, user_id, "owner")
+            for attempt_number in range(1, self.admin.MAX_2FA_ATTEMPTS + 1):
+                with self.assertRaises(HTTPException) as rejected:
+                    await self.admin.verify_two_factor.__wrapped__(
+                        response=Response(), request=None,
+                        body=self.admin.TwoFactorVerifyBody(
+                            temp_token=token, code=invalid_code,
+                        ),
+                        db=db,
+                    )
+                self.assertEqual(rejected.exception.status_code, 401)
+                async with db.execute(
+                    "SELECT failed_attempts FROM temp_2fa_sessions WHERE token=?", (token,)
+                ) as cur:
+                    challenge = await cur.fetchone()
+                if attempt_number < self.admin.MAX_2FA_ATTEMPTS:
+                    self.assertEqual(challenge["failed_attempts"], attempt_number)
+                else:
+                    self.assertIsNone(challenge)
+
+            with self.assertRaises(HTTPException) as locked:
+                await self.admin.verify_two_factor.__wrapped__(
+                    response=Response(), request=None,
+                    body=self.admin.TwoFactorVerifyBody(temp_token=token, code=valid_code),
+                    db=db,
+                )
+            self.assertEqual(locked.exception.status_code, 401)
+            async with db.execute(
+                "SELECT COUNT(*) FROM logs WHERE action='2fa_challenge_failed'"
+            ) as cur:
+                self.assertEqual((await cur.fetchone())[0], self.admin.MAX_2FA_ATTEMPTS)
+
+    async def test_totp_step_cannot_authenticate_two_pending_challenges(self):
+        user_id, secret = await self._create_admin_user(two_factor_enabled=1)
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            first = await self.admin.create_temp_2fa_session(db, user_id, "owner")
+            second = await self.admin.create_temp_2fa_session(db, user_id, "owner")
+            code = pyotp.TOTP(secret).now()
+            await self.admin.verify_two_factor.__wrapped__(
+                response=Response(), request=None,
+                body=self.admin.TwoFactorVerifyBody(temp_token=first, code=code), db=db,
+            )
+            with self.assertRaises(HTTPException) as replay:
+                await self.admin.verify_two_factor.__wrapped__(
+                    response=Response(), request=None,
+                    body=self.admin.TwoFactorVerifyBody(temp_token=second, code=code), db=db,
+                )
+            self.assertEqual(replay.exception.status_code, 401)
+            async with db.execute(
+                "SELECT COUNT(*) FROM admin_sessions WHERE user_id=?", (user_id,)
+            ) as cur:
+                self.assertEqual((await cur.fetchone())[0], 1)
+            async with db.execute(
+                "SELECT COUNT(*) FROM temp_2fa_sessions WHERE token=?", (second,)
+            ) as cur:
+                self.assertEqual((await cur.fetchone())[0], 0)
+            async with db.execute(
+                "SELECT COUNT(*) FROM logs WHERE action='2fa_code_replay_blocked'"
+            ) as cur:
+                self.assertEqual((await cur.fetchone())[0], 1)
+
     async def test_cleanup_removes_expired_temp_2fa_sessions(self):
         user_id, _ = await self._create_admin_user(two_factor_enabled=0)
 

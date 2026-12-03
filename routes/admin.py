@@ -40,6 +40,7 @@ ADMIN_SESSION_HOURS = int(os.getenv("ADMIN_SESSION_HOURS", "8"))
 MAX_PAGE_SIZE = int(os.getenv("MAX_PAGE_SIZE", "200"))
 TEMP_2FA_TTL_MINUTES = int(os.getenv("TEMP_2FA_TTL_MINUTES", "5"))
 TEMP_2FA_SWEEP_SECONDS = int(os.getenv("TEMP_2FA_SWEEP_SECONDS", "60"))
+MAX_2FA_ATTEMPTS = max(3, min(int(os.getenv("MAX_2FA_ATTEMPTS", "5")), 10))
 ADMIN_COOKIE_NAME = "enauth_admin_session"
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true").lower() == "true"
 SERVER_STARTED_MONOTONIC = time.monotonic()
@@ -421,8 +422,8 @@ async def admin_me(user=Depends(require_admin)):
 # ─── Two-Factor Authentication (TOTP) Endpoints ─────────────────────────────
 
 class TwoFactorVerifyBody(BaseModel):
-    temp_token: str
-    code: str
+    temp_token: str = Field(min_length=32, max_length=256)
+    code: str = Field(pattern=r"^\d{6}$")
 
 @router.post("/auth/2fa/setup")
 @limiter.limit("10/minute")
@@ -451,7 +452,7 @@ async def setup_two_factor(request: Request = None, user=Depends(require_admin),
 
 
 class TwoFactorEnableBody(BaseModel):
-    code: str
+    code: str = Field(pattern=r"^\d{6}$")
 
 @router.post("/auth/2fa/enable")
 @limiter.limit("10/minute")
@@ -472,7 +473,10 @@ async def enable_two_factor(request: Request = None, body: TwoFactorEnableBody =
         raise HTTPException(400, "Invalid verification code.")
 
     # Mark as enabled
-    await db.execute("UPDATE admin_users SET two_factor_enabled = 1 WHERE id = ?", (user["id"],))
+    await db.execute(
+        "UPDATE admin_users SET two_factor_enabled=1,last_two_factor_step=NULL WHERE id=?",
+        (user["id"],),
+    )
     await log_action(db, "2fa_enable", details=f"Enabled 2FA for administrative user {user['username']}")
     await db.commit()
     return {"ok": True}
@@ -497,7 +501,11 @@ async def disable_two_factor(request: Request = None, body: TwoFactorEnableBody 
         raise HTTPException(400, "Invalid verification code.")
 
     # Mark as disabled
-    await db.execute("UPDATE admin_users SET two_factor_enabled = 0, two_factor_secret = NULL WHERE id = ?", (user["id"],))
+    await db.execute(
+        """UPDATE admin_users SET two_factor_enabled=0,two_factor_secret=NULL,
+                  last_two_factor_step=NULL WHERE id=?""",
+        (user["id"],),
+    )
     await log_action(db, "2fa_disable", details=f"Disabled 2FA for administrative user {user['username']}")
     await db.commit()
     return {"ok": True}
@@ -514,7 +522,7 @@ async def verify_two_factor(response: Response, request: Request = None, body: T
     ) as cur:
         sess = await cur.fetchone()
 
-    if not sess:
+    if not sess or int(sess["failed_attempts"] or 0) >= MAX_2FA_ATTEMPTS:
         raise HTTPException(401, "Invalid or expired temporary session.")
 
     if sess["expires_at"] <= utcnow():
@@ -526,18 +534,55 @@ async def verify_two_factor(response: Response, request: Request = None, body: T
     async with db.execute("SELECT * FROM admin_users WHERE id = ?", (sess["user_id"],)) as cur:
         user = await cur.fetchone()
 
-    if not user:
-        raise HTTPException(401, "User not found.")
+    if (not user or user["two_factor_enabled"] != 1
+            or not user["two_factor_secret"]):
+        await db.execute("DELETE FROM temp_2fa_sessions WHERE token=?", (body.temp_token,))
+        await db.commit()
+        raise HTTPException(401, "Invalid or expired temporary session.")
 
     totp = pyotp.TOTP(user["two_factor_secret"])
     if not totp.verify(body.code.strip()):
+        updated = await db.execute(
+            """UPDATE temp_2fa_sessions SET failed_attempts=failed_attempts+1
+               WHERE token=? AND expires_at>? AND failed_attempts<?""",
+            (body.temp_token, utcnow(), MAX_2FA_ATTEMPTS),
+        )
+        async with db.execute(
+            "SELECT failed_attempts FROM temp_2fa_sessions WHERE token=?", (body.temp_token,)
+        ) as cur:
+            attempt = await cur.fetchone()
+        locked = updated.rowcount != 1 or not attempt or attempt["failed_attempts"] >= MAX_2FA_ATTEMPTS
+        if locked:
+            await db.execute("DELETE FROM temp_2fa_sessions WHERE token=?", (body.temp_token,))
+        await log_action(
+            db, "2fa_challenge_failed",
+            details=(f"user_id={sess['user_id']}; attempts="
+                     f"{attempt['failed_attempts'] if attempt else MAX_2FA_ATTEMPTS}; locked={locked}"),
+        )
+        await db.commit()
+        raise HTTPException(401, "Invalid verification code.")
+
+    # A TOTP value is a one-time credential even when multiple password-login
+    # challenges exist. Atomically consume its time step at the account level.
+    current_step = int(time.time() // totp.interval)
+    consumed_step = await db.execute(
+        """UPDATE admin_users SET last_two_factor_step=?
+           WHERE id=? AND two_factor_enabled=1
+             AND (last_two_factor_step IS NULL OR last_two_factor_step<?)""",
+        (current_step, user["id"], current_step),
+    )
+    if consumed_step.rowcount != 1:
+        await db.execute("DELETE FROM temp_2fa_sessions WHERE token=?", (body.temp_token,))
+        await log_action(db, "2fa_code_replay_blocked", details=f"user_id={user['id']}")
+        await db.commit()
         raise HTTPException(401, "Invalid verification code.")
 
     # Consume the challenge atomically before creating a session. Concurrent
     # submissions of the same code/challenge must not create multiple sessions.
     consumed = await db.execute(
-        "DELETE FROM temp_2fa_sessions WHERE token = ? AND expires_at > ?",
-        (body.temp_token, utcnow()),
+        """DELETE FROM temp_2fa_sessions
+           WHERE token=? AND expires_at>? AND failed_attempts<?""",
+        (body.temp_token, utcnow(), MAX_2FA_ATTEMPTS),
     )
     if consumed.rowcount != 1:
         await db.rollback()
@@ -1135,7 +1180,7 @@ async def reseller_ledger(reseller_id: str, user=Depends(require_admin), db: aio
     if owner_id:
         sql += " AND r.owner_user_id = ?"
         args.append(owner_id)
-    sql += " ORDER BY l.created_at DESC"
+    sql += " ORDER BY l.created_at DESC,l.rowid DESC"
     async with db.execute(sql, args) as cur:
         return rows_to_list(await cur.fetchall())
 

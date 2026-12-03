@@ -14,7 +14,8 @@ then displays a product dropdown instead of requiring a product ID.
 Operational controls include `/pauseapp` and `/resumeapp`. Resuming first shows
 a compensation preview unless `confirm:true` is supplied. Reseller accounts,
 balances, and reseller credentials are intentionally unavailable through the
-Discord integration and remain panel-only. Higher-impact commands require the
+Discord integration and remain limited to the panel or unbound owner API keys.
+Higher-impact commands require the
 app-bound Discord integration key in addition to the configured Discord role. Treat that role as privileged:
 members who have it can replace or remove the Discord server's EnAuth connection.
 

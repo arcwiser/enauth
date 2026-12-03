@@ -415,6 +415,7 @@ Environment variables (see `.env.example`):
 - `MAX_JSON_BYTES`: Limit for all other request bodies (default: 2 MiB); actual streamed bytes are counted even without Content-Length
 - `AUTO_BACKUP_HOURS`: Verified scheduled-backup interval; `0` disables it
 - `BACKUP_ENCRYPTION_KEY`: Encrypts signing-key copies stored beside scheduled database backups
+- `MAX_2FA_ATTEMPTS`: Failed TOTP submissions allowed per temporary login challenge (default: 5, range: 3-10)
 
 Loader releases are managed from **Loader releases** in the panel. Publish each
 new version under the same logical filename (for example `loader.exe`); EnAuth
@@ -648,6 +649,7 @@ The system uses SQLite with the following main tables:
 - TLS is mandatory for non-local SDK connections; certificate errors are never ignored
 - License keys are returned only when created and stored as server-peppered hashes
 - Dashboard sessions use `HttpOnly`, `SameSite=Strict` cookies rather than browser storage
+- TOTP challenges enforce durable per-challenge attempt limits and reject reuse of a code's time step across login challenges
 - Replay nonces are stored in SQLite so protection survives restarts and multiple workers
 - Protocol 2 SDK builds contain no application secret; TLS protects client requests
 - Every server response is asymmetrically signed and bound to the exact request context
@@ -669,6 +671,10 @@ For issues and questions, please refer to the project documentation or contact t
 
 ### Unreleased
 
+- Updated the Discord bot cryptography dependency out of a vulnerable release
+  range identified by dependency auditing.
+- Added durable MFA attempt limits and account-level TOTP replay prevention so
+  distributed source IPs or parallel login challenges cannot bypass 2FA controls.
 - Completed API-key reseller catalog management with product grants, quotas,
   pricing permissions, ledger/order analytics, and masked license references.
 - Added scoped product-pricing management and protected completed reseller

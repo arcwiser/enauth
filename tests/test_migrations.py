@@ -129,6 +129,22 @@ class DatabaseMigrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue({"credential_id", "operation", "idempotency_key_hash", "request_hash",
                          "result_json", "expires_at"} <= columns)
 
+    async def test_mfa_replay_protection_schema(self):
+        await self.database.init_db()
+        async with self.database.aiosqlite.connect(self.db_path) as db:
+            async with db.execute("PRAGMA table_info(temp_2fa_sessions)") as cur:
+                challenge_columns = {row[1] for row in await cur.fetchall()}
+            async with db.execute("PRAGMA table_info(admin_users)") as cur:
+                admin_columns = {row[1] for row in await cur.fetchall()}
+            async with db.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' "
+                "AND name='idx_temp_2fa_user_expiry'"
+            ) as cur:
+                index = await cur.fetchone()
+        self.assertIn("failed_attempts", challenge_columns)
+        self.assertIn("last_two_factor_step", admin_columns)
+        self.assertIsNotNone(index)
+
     async def test_license_query_indexes(self):
         await self.database.init_db()
         async with self.database.aiosqlite.connect(self.db_path) as db:

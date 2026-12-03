@@ -98,6 +98,9 @@ CREATE TABLE IF NOT EXISTS admin_users (
     email         TEXT,
     role          TEXT NOT NULL DEFAULT 'admin',
     theme         TEXT DEFAULT 'dark',
+    two_factor_enabled INTEGER DEFAULT 0,
+    two_factor_secret TEXT,
+    last_two_factor_step INTEGER,
     created_at    DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -560,6 +563,8 @@ async def _apply_schema_v1(db: aiosqlite.Connection):
         await db.execute("ALTER TABLE admin_users ADD COLUMN two_factor_enabled INTEGER DEFAULT 0")
     if "two_factor_secret" not in admin_cols:
         await db.execute("ALTER TABLE admin_users ADD COLUMN two_factor_secret TEXT")
+    if "last_two_factor_step" not in admin_cols:
+        await db.execute("ALTER TABLE admin_users ADD COLUMN last_two_factor_step INTEGER")
 
     await db.execute("CREATE INDEX IF NOT EXISTS idx_apps_owner ON applications(owner_user_id)")
     await db.execute("CREATE INDEX IF NOT EXISTS idx_resellers_owner ON resellers(owner_user_id)")
@@ -572,6 +577,7 @@ async def _apply_schema_v2(db: aiosqlite.Connection):
             user_id    TEXT NOT NULL REFERENCES admin_users(id) ON DELETE CASCADE,
             role       TEXT NOT NULL,
             token      TEXT NOT NULL UNIQUE,
+            failed_attempts INTEGER NOT NULL DEFAULT 0,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             expires_at DATETIME NOT NULL
         )
