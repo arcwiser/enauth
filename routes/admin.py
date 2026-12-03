@@ -42,6 +42,8 @@ TEMP_2FA_TTL_MINUTES = int(os.getenv("TEMP_2FA_TTL_MINUTES", "5"))
 TEMP_2FA_SWEEP_SECONDS = int(os.getenv("TEMP_2FA_SWEEP_SECONDS", "60"))
 MAX_2FA_ATTEMPTS = max(3, min(int(os.getenv("MAX_2FA_ATTEMPTS", "5")), 10))
 PASSWORD_RESET_TTL_MINUTES = max(5, min(int(os.getenv("PASSWORD_RESET_TTL_MINUTES", "15")), 60))
+MAX_LOGIN_STRIKES = max(3, min(int(os.getenv("MAX_LOGIN_STRIKES", "5")), 20))
+LOGIN_LOCKOUT_MINUTES = max(1, min(int(os.getenv("LOGIN_LOCKOUT_MINUTES", "15")), 1440))
 ADMIN_COOKIE_NAME = "enauth_admin_session"
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true").lower() == "true"
 SERVER_STARTED_MONOTONIC = time.monotonic()
@@ -150,6 +152,47 @@ async def hash_password_nonblocking(password: str) -> str:
 async def verify_password_nonblocking(password: str, hashed: Optional[str]) -> bool:
     """Preserve constant-time unknown-user checks without blocking other requests."""
     return await asyncio.to_thread(verify_password_constant_time, password, hashed)
+
+
+def login_lock_active(account) -> bool:
+    locked_until = account["login_locked_until"]
+    return bool(locked_until and locked_until > utcnow())
+
+
+async def record_login_failure(db: aiosqlite.Connection, table: str, account) -> tuple[int, bool]:
+    """Persist a per-account strike and begin a timed lockout at the threshold."""
+    if table not in {"admin_users", "resellers", "licenses"}:
+        raise ValueError("Unsupported login account table")
+    now, locked_until = utcnow(), future_minutes(LOGIN_LOCKOUT_MINUTES)
+    await db.execute(
+        f"""UPDATE {table} SET
+               login_strikes=CASE
+                   WHEN login_locked_until IS NOT NULL AND login_locked_until<=? THEN 1
+                   ELSE login_strikes+1 END,
+               login_locked_until=CASE
+                   WHEN (CASE WHEN login_locked_until IS NOT NULL AND login_locked_until<=?
+                              THEN 1 ELSE login_strikes+1 END)>=?
+                   THEN ? ELSE NULL END
+            WHERE id=?""",
+        (now, now, MAX_LOGIN_STRIKES, locked_until, account["id"]),
+    )
+    async with db.execute(
+        f"SELECT login_strikes,login_locked_until FROM {table} WHERE id=?",
+        (account["id"],),
+    ) as cur:
+        state = await cur.fetchone()
+    strikes = int(state["login_strikes"])
+    locked = bool(state["login_locked_until"] and state["login_locked_until"] > now)
+    return strikes, locked
+
+
+async def clear_login_failures(db: aiosqlite.Connection, table: str, account_id: str) -> None:
+    if table not in {"admin_users", "resellers", "licenses"}:
+        raise ValueError("Unsupported login account table")
+    await db.execute(
+        f"UPDATE {table} SET login_strikes=0,login_locked_until=NULL WHERE id=?",
+        (account_id,),
+    )
 
 
 async def require_admin(request: Request,
@@ -393,8 +436,20 @@ async def admin_login(response: Response, request: Request = None, body: LoginBo
     password_valid = await verify_password_nonblocking(
         body.password, user["password_hash"] if user else None
     )
-    if not user or not password_valid:
+    if user and login_lock_active(user):
+        await log_action(db, "admin_login_locked", details=f"user_id={user['id']}")
+        await db.commit()
         raise HTTPException(401, "Invalid credentials")
+    if not user or not password_valid:
+        if user:
+            strikes, locked = await record_login_failure(db, "admin_users", user)
+            await log_action(
+                db, "admin_login_failed",
+                details=f"user_id={user['id']}; strikes={strikes}; locked={locked}",
+            )
+            await db.commit()
+        raise HTTPException(401, "Invalid credentials")
+    await clear_login_failures(db, "admin_users", user["id"])
 
     # 2FA Check
     if user["two_factor_enabled"] == 1:
@@ -1360,8 +1415,20 @@ async def reseller_signin(request: Request, body: LoginBody, db: aiosqlite.Conne
     password_valid = await verify_password_nonblocking(
         body.password, reseller["password_hash"] if reseller else None
     )
-    if not reseller or not password_valid:
+    if reseller and login_lock_active(reseller):
+        await log_action(db, "reseller_login_locked", details=f"reseller={reseller['id']}")
+        await db.commit()
         raise HTTPException(401, "Invalid reseller credentials")
+    if not reseller or not password_valid:
+        if reseller:
+            strikes, locked = await record_login_failure(db, "resellers", reseller)
+            await log_action(
+                db, "reseller_login_failed",
+                details=f"reseller={reseller['id']}; strikes={strikes}; locked={locked}",
+            )
+            await db.commit()
+        raise HTTPException(401, "Invalid reseller credentials")
+    await clear_login_failures(db, "resellers", reseller["id"])
     token = generate_session_token()
     await db.execute(
         "INSERT INTO reseller_sessions (id, reseller_id, token, expires_at) VALUES (?, ?, ?, ?)",
@@ -4001,6 +4068,7 @@ async def update_user(user_id: str, body: UpdateUserBody,
         validate_password_policy(body.password)
         updates.append("password_hash = ?")
         args.append(await hash_password_nonblocking(body.password))
+        updates.extend(("login_strikes=0", "login_locked_until=NULL"))
     if body.role and caller["role"] == "owner":
         updates.append("role = ?"); args.append(body.role)
     if body.theme is not None:
@@ -4089,7 +4157,8 @@ async def verify_password_reset(request: Request = None, body: PasswordResetVeri
 
     # Update password
     await db.execute(
-        "UPDATE admin_users SET password_hash = ? WHERE id = ?",
+        """UPDATE admin_users SET password_hash=?,login_strikes=0,login_locked_until=NULL
+           WHERE id=?""",
         (new_password_hash, reset_token["user_id"])
     )
     await db.execute("DELETE FROM admin_sessions WHERE user_id = ?", (reset_token["user_id"],))
@@ -4857,13 +4926,16 @@ async def portal_login(request: Request = None, body: PortalLoginBody = None, db
     if not lic:
         raise HTTPException(401, "Invalid credentials")
 
-    # Security: enforce strike-based lockout against distributed brute force.
-    # IP rate limiting alone is insufficient if the attacker rotates IPs.
-    if lic["login_strikes"] >= MAX_LOGIN_STRIKES:
-        raise HTTPException(403, "Account locked due to too many failed attempts")
+    if login_lock_active(lic):
+        await log_action(db, "portal_login_locked", app_id=app_id,
+                         details=f"license_id={lic['id']}")
+        await db.commit()
+        raise HTTPException(401, "Invalid credentials")
 
     if not password_valid:
-        await db.execute("UPDATE licenses SET login_strikes = login_strikes + 1 WHERE id = ?", (lic["id"],))
+        strikes, locked = await record_login_failure(db, "licenses", lic)
+        await log_action(db, "portal_login_failed", app_id=app_id,
+                         details=f"license_id={lic['id']}; strikes={strikes}; locked={locked}")
         await db.commit()
         raise HTTPException(401, "Invalid credentials")
 
@@ -4878,7 +4950,7 @@ async def portal_login(request: Request = None, body: PortalLoginBody = None, db
         (generate_uid(), lic["id"], token, future_hours(8)),
     )
     # Reset strikes on successful login
-    await db.execute("UPDATE licenses SET login_strikes = 0 WHERE id = ?", (lic["id"],))
+    await clear_login_failures(db, "licenses", lic["id"])
     await db.commit()
     return {"token": token, "username": username}
 

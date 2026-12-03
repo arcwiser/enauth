@@ -424,7 +424,8 @@ archives the previous release automatically. SDK applications can call
 `AutoUpdateLoader("loader.exe", "1.2.0")` after login and validation. A `true`
 result means the signed and SHA-256-verified update was staged and the process
 should exit immediately so the updater can replace and restart it.
-- `MAX_LOGIN_STRIKES`: Maximum failed login attempts before lockout (default: 5)
+- `MAX_LOGIN_STRIKES`: Failed account-login attempts before a timed lockout (default: 5, range: 3-20)
+- `LOGIN_LOCKOUT_MINUTES`: Admin, reseller, portal, and SDK license lockout duration (default: 15, range: 1-1440)
 - `NONCE_CACHE_SIZE`: Maximum nonces to remember for replay protection (default: 10000)
 - `NONCE_TTL`: Nonce time-to-live in seconds (default: 120)
 
@@ -672,6 +673,10 @@ For issues and questions, please refer to the project documentation or contact t
 
 ### Unreleased
 
+- Added durable timed per-account lockouts for admin, reseller, portal, and SDK
+  license authentication, closing distributed-IP credential-stuffing bypasses.
+- Replaced permanent portal/license lockouts with automatic recovery after the
+  configured interval and fixed the portal's undefined lockout configuration.
 - Bounded password-reset state to one short-lived credential per account,
   revoked older credentials on reissue, and added automatic expired/used cleanup.
 - Moved bcrypt hashing and verification off the async event loop across admin,

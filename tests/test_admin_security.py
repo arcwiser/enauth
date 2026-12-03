@@ -1,4 +1,5 @@
 import importlib
+import asyncio
 import io
 import os
 import hashlib
@@ -9,7 +10,7 @@ import unittest
 import threading
 from pathlib import Path
 import logging
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import aiosqlite
 import pyotp
@@ -592,6 +593,154 @@ class AdminSecurityTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result["token"])
             async with db.execute("SELECT 1 FROM reseller_sessions WHERE token=?", (result["token"],)) as cur:
                 self.assertIsNotNone(await cur.fetchone())
+
+    async def test_admin_reseller_and_portal_logins_use_timed_account_lockouts(self):
+        user_id, _ = await self._create_admin_user(two_factor_enabled=0)
+        verifier = AsyncMock(side_effect=lambda password, _stored: password == "Password123!")
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute(
+                "INSERT INTO resellers(id,username,password_hash) VALUES('reseller-lock','seller-lock','unused')"
+            )
+            await db.execute(
+                "INSERT INTO applications(id,name,secret_key) VALUES('app-lock','Lock App',?)",
+                ("l" * 64,),
+            )
+            await db.execute(
+                "INSERT INTO products(id,app_id,name,level) VALUES('product-lock','app-lock','Lock','lock')"
+            )
+            await db.execute(
+                "INSERT INTO panels(id,name,app_id) VALUES('panel-lock','Lock Panel','app-lock')"
+            )
+            await db.execute(
+                """INSERT INTO licenses(id,key,key_hash,app_id,client_username,client_password_hash)
+                   VALUES('license-lock','masked-lock',?,'app-lock','portal-user','unused')""",
+                ("f" * 64,),
+            )
+            await db.execute(
+                "INSERT INTO license_products(id,license_id,product_id) VALUES('ent-lock','license-lock','product-lock')"
+            )
+            await db.commit()
+
+            with patch.object(self.admin, "verify_password_nonblocking", verifier):
+                for _ in range(self.admin.MAX_LOGIN_STRIKES):
+                    with self.assertRaises(HTTPException) as rejected:
+                        await self.admin.admin_login.__wrapped__(
+                            response=Response(), request=None,
+                            body=self.admin.LoginBody(username="admin", password="wrong"), db=db,
+                        )
+                    self.assertEqual(rejected.exception.status_code, 401)
+                with self.assertRaises(HTTPException) as admin_locked:
+                    await self.admin.admin_login.__wrapped__(
+                        response=Response(), request=None,
+                        body=self.admin.LoginBody(username="admin", password="Password123!"), db=db,
+                    )
+                self.assertEqual(admin_locked.exception.status_code, 401)
+                await db.execute(
+                    "UPDATE admin_users SET login_locked_until='2000-01-01 00:00:00' WHERE id=?",
+                    (user_id,),
+                )
+                await db.commit()
+                logged_in = await self.admin.admin_login.__wrapped__(
+                    response=Response(), request=None,
+                    body=self.admin.LoginBody(username="admin", password="Password123!"), db=db,
+                )
+                self.assertEqual(logged_in["username"], "admin")
+
+                for _ in range(self.admin.MAX_LOGIN_STRIKES):
+                    with self.assertRaises(HTTPException):
+                        await self.admin.reseller_signin.__wrapped__(
+                            request=None,
+                            body=self.admin.LoginBody(username="seller-lock", password="wrong"), db=db,
+                        )
+                with self.assertRaises(HTTPException) as reseller_locked:
+                    await self.admin.reseller_signin.__wrapped__(
+                        request=None,
+                        body=self.admin.LoginBody(username="seller-lock", password="Password123!"), db=db,
+                    )
+                self.assertEqual(reseller_locked.exception.status_code, 401)
+                await db.execute(
+                    "UPDATE resellers SET login_locked_until='2000-01-01 00:00:00' WHERE id='reseller-lock'"
+                )
+                await db.commit()
+                reseller_login = await self.admin.reseller_signin.__wrapped__(
+                    request=None,
+                    body=self.admin.LoginBody(username="seller-lock", password="Password123!"), db=db,
+                )
+                self.assertEqual(reseller_login["reseller_id"], "reseller-lock")
+
+                for _ in range(self.admin.MAX_LOGIN_STRIKES):
+                    with self.assertRaises(HTTPException):
+                        await self.admin.portal_login.__wrapped__(
+                            request=None,
+                            body=self.admin.PortalLoginBody(
+                                panel_id="panel-lock", username="portal-user", password="wrong",
+                            ),
+                            db=db,
+                        )
+                with self.assertRaises(HTTPException) as portal_locked:
+                    await self.admin.portal_login.__wrapped__(
+                        request=None,
+                        body=self.admin.PortalLoginBody(
+                            panel_id="panel-lock", username="portal-user", password="Password123!",
+                        ),
+                        db=db,
+                    )
+                self.assertEqual(portal_locked.exception.status_code, 401)
+                await db.execute(
+                    "UPDATE licenses SET login_locked_until='2000-01-01 00:00:00' WHERE id='license-lock'"
+                )
+                await db.commit()
+                portal_login = await self.admin.portal_login.__wrapped__(
+                    request=None,
+                    body=self.admin.PortalLoginBody(
+                        panel_id="panel-lock", username="portal-user", password="Password123!",
+                    ),
+                    db=db,
+                )
+                self.assertTrue(portal_login["token"])
+
+            for table, item_id in (
+                ("admin_users", user_id), ("resellers", "reseller-lock"),
+                ("licenses", "license-lock"),
+            ):
+                async with db.execute(
+                    f"SELECT login_strikes,login_locked_until FROM {table} WHERE id=?", (item_id,)
+                ) as cur:
+                    state = await cur.fetchone()
+                self.assertEqual(state["login_strikes"], 0)
+                self.assertIsNone(state["login_locked_until"])
+
+    async def test_parallel_account_login_failures_are_not_lost(self):
+        user_id, _ = await self._create_admin_user(two_factor_enabled=0)
+
+        async def fail_once():
+            async with aiosqlite.connect(self.db_path) as db:
+                db.row_factory = aiosqlite.Row
+                await db.execute("PRAGMA busy_timeout=5000")
+                async with db.execute(
+                    "SELECT * FROM admin_users WHERE id=?", (user_id,)
+                ) as cur:
+                    account = await cur.fetchone()
+                result = await self.admin.record_login_failure(db, "admin_users", account)
+                await db.commit()
+                return result
+
+        results = await asyncio.gather(
+            *(fail_once() for _ in range(self.admin.MAX_LOGIN_STRIKES))
+        )
+        self.assertEqual(
+            sorted(strikes for strikes, _locked in results),
+            list(range(1, self.admin.MAX_LOGIN_STRIKES + 1)),
+        )
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT login_strikes,login_locked_until FROM admin_users WHERE id=?", (user_id,)
+            ) as cur:
+                state = await cur.fetchone()
+        self.assertEqual(state["login_strikes"], self.admin.MAX_LOGIN_STRIKES)
+        self.assertIsNotNone(state["login_locked_until"])
 
     async def test_password_work_runs_outside_async_event_loop(self):
         event_loop_thread = threading.get_ident()

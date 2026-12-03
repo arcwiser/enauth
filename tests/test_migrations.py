@@ -161,6 +161,14 @@ class DatabaseMigrationTests(unittest.IsolatedAsyncioTestCase):
         unique_by_name = {row[1]: row[2] for row in index_rows}
         self.assertEqual(unique_by_name["idx_password_reset_user"], 1)
 
+    async def test_timed_login_lockout_schema(self):
+        await self.database.init_db()
+        async with self.database.aiosqlite.connect(self.db_path) as db:
+            for table in ("admin_users", "resellers", "licenses"):
+                async with db.execute(f"PRAGMA table_info({table})") as cur:
+                    columns = {row[1] for row in await cur.fetchall()}
+                self.assertTrue({"login_strikes", "login_locked_until"} <= columns)
+
     async def test_license_query_indexes(self):
         await self.database.init_db()
         async with self.database.aiosqlite.connect(self.db_path) as db:

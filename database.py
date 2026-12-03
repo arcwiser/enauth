@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS licenses (
     metadata     TEXT,
     hwid_reset_at DATETIME,
     last_ip      TEXT,
-    login_strikes INTEGER DEFAULT 0
+    login_strikes INTEGER DEFAULT 0,
+    login_locked_until DATETIME
 );
 
 CREATE TABLE IF NOT EXISTS license_products (
@@ -101,6 +102,8 @@ CREATE TABLE IF NOT EXISTS admin_users (
     two_factor_enabled INTEGER DEFAULT 0,
     two_factor_secret TEXT,
     last_two_factor_step INTEGER,
+    login_strikes INTEGER NOT NULL DEFAULT 0,
+    login_locked_until DATETIME,
     created_at    DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -277,6 +280,8 @@ CREATE TABLE IF NOT EXISTS resellers (
     owner_user_id TEXT REFERENCES auth_users(id) ON DELETE CASCADE,
     balance       REAL NOT NULL DEFAULT 0,
     is_active     INTEGER NOT NULL DEFAULT 1,
+    login_strikes INTEGER NOT NULL DEFAULT 0,
+    login_locked_until DATETIME,
     created_at    DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -494,6 +499,8 @@ async def _apply_schema_v1(db: aiosqlite.Connection):
         await db.execute("ALTER TABLE licenses ADD COLUMN last_ip TEXT")
     if "login_strikes" not in lic_cols:
         await db.execute("ALTER TABLE licenses ADD COLUMN login_strikes INTEGER DEFAULT 0")
+    if "login_locked_until" not in lic_cols:
+        await db.execute("ALTER TABLE licenses ADD COLUMN login_locked_until DATETIME")
     if "client_username" not in lic_cols:
         await db.execute("ALTER TABLE licenses ADD COLUMN client_username TEXT")
     if "client_password_hash" not in lic_cols:
@@ -565,6 +572,17 @@ async def _apply_schema_v1(db: aiosqlite.Connection):
         await db.execute("ALTER TABLE admin_users ADD COLUMN two_factor_secret TEXT")
     if "last_two_factor_step" not in admin_cols:
         await db.execute("ALTER TABLE admin_users ADD COLUMN last_two_factor_step INTEGER")
+    if "login_strikes" not in admin_cols:
+        await db.execute("ALTER TABLE admin_users ADD COLUMN login_strikes INTEGER NOT NULL DEFAULT 0")
+    if "login_locked_until" not in admin_cols:
+        await db.execute("ALTER TABLE admin_users ADD COLUMN login_locked_until DATETIME")
+
+    async with db.execute("PRAGMA table_info(resellers)") as cur:
+        reseller_cols = [r[1] for r in await cur.fetchall()]
+    if "login_strikes" not in reseller_cols:
+        await db.execute("ALTER TABLE resellers ADD COLUMN login_strikes INTEGER NOT NULL DEFAULT 0")
+    if "login_locked_until" not in reseller_cols:
+        await db.execute("ALTER TABLE resellers ADD COLUMN login_locked_until DATETIME")
 
     await db.execute("CREATE INDEX IF NOT EXISTS idx_apps_owner ON applications(owner_user_id)")
     await db.execute("CREATE INDEX IF NOT EXISTS idx_resellers_owner ON resellers(owner_user_id)")

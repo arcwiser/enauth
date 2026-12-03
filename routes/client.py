@@ -32,7 +32,8 @@ TIMESTAMP_TOLERANCE  = int(os.getenv("TIMESTAMP_TOLERANCE", "60"))      # ±60 s
 SESSION_DURATION     = int(os.getenv("SESSION_DURATION", "86400"))       # 24 hours
 SESSION_TOKEN_SECONDS = max(60, int(os.getenv("SESSION_TOKEN_SECONDS", "300")))
 DOWNLOAD_TICKET_SECONDS = max(10, min(int(os.getenv("DOWNLOAD_TICKET_SECONDS", "60")), 300))
-MAX_LOGIN_STRIKES    = int(os.getenv("MAX_LOGIN_STRIKES", "5"))          # lock key after 5 bad attempts (down from 10)
+MAX_LOGIN_STRIKES    = max(3, min(int(os.getenv("MAX_LOGIN_STRIKES", "5")), 20))
+LOGIN_LOCKOUT_MINUTES = max(1, min(int(os.getenv("LOGIN_LOCKOUT_MINUTES", "15")), 1440))
 NONCE_CACHE_SIZE     = int(os.getenv("NONCE_CACHE_SIZE", "10000"))      # max unique nonces to remember
 NONCE_TTL            = int(os.getenv("NONCE_TTL", "120"))                # seconds to keep a nonce (2× tolerance)
 REQUIRE_SESSION_HWID = os.getenv("REQUIRE_SESSION_HWID", "true").lower() == "true"
@@ -445,6 +446,35 @@ def future(seconds: int) -> str:
     return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def license_login_lock_active(license_row) -> bool:
+    locked_until = license_row["login_locked_until"]
+    return bool(locked_until and locked_until > utcnow())
+
+
+async def record_license_login_failure(db, license_row) -> tuple[int, bool]:
+    now, locked_until = utcnow(), future(LOGIN_LOCKOUT_MINUTES * 60)
+    await db.execute(
+        """UPDATE licenses SET
+               login_strikes=CASE
+                   WHEN login_locked_until IS NOT NULL AND login_locked_until<=? THEN 1
+                   ELSE login_strikes+1 END,
+               login_locked_until=CASE
+                   WHEN (CASE WHEN login_locked_until IS NOT NULL AND login_locked_until<=?
+                              THEN 1 ELSE login_strikes+1 END)>=?
+                   THEN ? ELSE NULL END
+           WHERE id=?""",
+        (now, now, MAX_LOGIN_STRIKES, locked_until, license_row["id"]),
+    )
+    async with db.execute(
+        "SELECT login_strikes,login_locked_until FROM licenses WHERE id=?",
+        (license_row["id"],),
+    ) as cur:
+        state = await cur.fetchone()
+    strikes = int(state["login_strikes"])
+    locked = bool(state["login_locked_until"] and state["login_locked_until"] > now)
+    return strikes, locked
+
+
 # ─── /init ───────────────────────────────────────────────────────────────────
 
 @router.post("/init")
@@ -573,7 +603,7 @@ async def client_login(request: Request, req: EncryptedRequest,
         )
 
     # ── Brute force lockout (5 strikes) ──
-    if lic["login_strikes"] >= MAX_LOGIN_STRIKES:
+    if license_login_lock_active(lic):
         await log_action(db, "login_locked", license_key=mask_license_key(license_key), app_id=app["id"],
                          ip=ip, hwid=hwid, details=f"Locked after {MAX_LOGIN_STRIKES} strikes")
         return enc_resp({"success": False, "message": "KEY_LOCKED_STRIKES"}, secret, req.app_id)
@@ -592,7 +622,7 @@ async def client_login(request: Request, req: EncryptedRequest,
         ) as cur:
             entitlement = await cur.fetchone()
             if not entitlement:
-                await db.execute("UPDATE licenses SET login_strikes = login_strikes + 1 WHERE id = ?", (lic["id"],))
+                await record_license_login_failure(db, lic)
                 await db.commit()
                 return enc_resp({"success": False, "message": "LEVEL_NOT_ALLOWED"}, secret, req.app_id)
     elif level:
@@ -608,7 +638,7 @@ async def client_login(request: Request, req: EncryptedRequest,
         ) as cur:
             entitlement = await cur.fetchone()
             if not entitlement:
-                await db.execute("UPDATE licenses SET login_strikes = login_strikes + 1 WHERE id = ?", (lic["id"],))
+                await record_license_login_failure(db, lic)
                 await db.commit()
                 return enc_resp({"success": False, "message": "LEVEL_NOT_ALLOWED"}, secret, req.app_id)
 
@@ -738,7 +768,8 @@ async def client_login(request: Request, req: EncryptedRequest,
 
     # ── Reset strikes on successful login ──
     await db.execute(
-        "UPDATE licenses SET last_ip = ?, login_strikes = 0 WHERE id = ?",
+        """UPDATE licenses SET last_ip=?,login_strikes=0,login_locked_until=NULL
+           WHERE id=?""",
         (ip, lic["id"]),
     )
     await db.commit()

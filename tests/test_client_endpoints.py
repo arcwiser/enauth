@@ -85,6 +85,50 @@ class ClientEndpointTests(unittest.IsolatedAsyncioTestCase):
             logger.removeHandler(handler)
         shutil.rmtree(self.workdir, ignore_errors=True)
 
+    async def test_sdk_license_lockout_expires_and_restarts_strike_window(self):
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute(
+                "INSERT INTO applications(id,name,secret_key) VALUES('lock-app','Lock App',?)",
+                ("k" * 64,),
+            )
+            await db.execute(
+                """INSERT INTO licenses(id,key,key_hash,app_id)
+                   VALUES('lock-license','masked-lock',?,'lock-app')""",
+                ("a" * 64,),
+            )
+            await db.commit()
+            for expected in range(1, self.client.MAX_LOGIN_STRIKES + 1):
+                async with db.execute(
+                    "SELECT * FROM licenses WHERE id='lock-license'"
+                ) as cur:
+                    license_row = await cur.fetchone()
+                strikes, locked = await self.client.record_license_login_failure(db, license_row)
+                await db.commit()
+                self.assertEqual(strikes, expected)
+                self.assertEqual(locked, expected >= self.client.MAX_LOGIN_STRIKES)
+            async with db.execute("SELECT * FROM licenses WHERE id='lock-license'") as cur:
+                locked_row = await cur.fetchone()
+            self.assertTrue(self.client.license_login_lock_active(locked_row))
+
+            await db.execute(
+                """UPDATE licenses SET login_locked_until='2000-01-01 00:00:00'
+                   WHERE id='lock-license'"""
+            )
+            await db.commit()
+            async with db.execute("SELECT * FROM licenses WHERE id='lock-license'") as cur:
+                expired_row = await cur.fetchone()
+            strikes, locked = await self.client.record_license_login_failure(db, expired_row)
+            await db.commit()
+            self.assertEqual(strikes, 1)
+            self.assertFalse(locked)
+            async with db.execute(
+                "SELECT login_strikes,login_locked_until FROM licenses WHERE id='lock-license'"
+            ) as cur:
+                restarted = await cur.fetchone()
+            self.assertEqual(restarted["login_strikes"], 1)
+            self.assertIsNone(restarted["login_locked_until"])
+
     async def _seed_app(self):
         app_id = "app-1"
         secret = "a" * 64

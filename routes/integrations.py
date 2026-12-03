@@ -2212,6 +2212,7 @@ async def update_reseller(reseller_id: str, body: ResellerUpdateBody,
         validate_reseller_credentials(existing["username"], body.password)
         updates.append("password_hash=?")
         args.append(await asyncio.to_thread(hash_password, body.password))
+        updates.extend(("login_strikes=0", "login_locked_until=NULL"))
     if "is_active" in fields:
         if body.is_active is None:
             raise HTTPException(400, "is_active cannot be null")
