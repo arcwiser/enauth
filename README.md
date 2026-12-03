@@ -416,6 +416,7 @@ Environment variables (see `.env.example`):
 - `AUTO_BACKUP_HOURS`: Verified scheduled-backup interval; `0` disables it
 - `BACKUP_ENCRYPTION_KEY`: Encrypts signing-key copies stored beside scheduled database backups
 - `MAX_2FA_ATTEMPTS`: Failed TOTP submissions allowed per temporary login challenge (default: 5, range: 3-10)
+- `PASSWORD_RESET_TTL_MINUTES`: Password-reset credential lifetime (default: 15, range: 5-60)
 
 Loader releases are managed from **Loader releases** in the panel. Publish each
 new version under the same logical filename (for example `loader.exe`); EnAuth
@@ -671,6 +672,8 @@ For issues and questions, please refer to the project documentation or contact t
 
 ### Unreleased
 
+- Bounded password-reset state to one short-lived credential per account,
+  revoked older credentials on reissue, and added automatic expired/used cleanup.
 - Moved bcrypt hashing and verification off the async event loop across admin,
   reseller, portal, password-reset, and legacy API-key authentication paths.
 - Enforced bcrypt's 72-byte password ceiling consistently, including multibyte

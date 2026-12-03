@@ -41,6 +41,7 @@ MAX_PAGE_SIZE = int(os.getenv("MAX_PAGE_SIZE", "200"))
 TEMP_2FA_TTL_MINUTES = int(os.getenv("TEMP_2FA_TTL_MINUTES", "5"))
 TEMP_2FA_SWEEP_SECONDS = int(os.getenv("TEMP_2FA_SWEEP_SECONDS", "60"))
 MAX_2FA_ATTEMPTS = max(3, min(int(os.getenv("MAX_2FA_ATTEMPTS", "5")), 10))
+PASSWORD_RESET_TTL_MINUTES = max(5, min(int(os.getenv("PASSWORD_RESET_TTL_MINUTES", "15")), 60))
 ADMIN_COOKIE_NAME = "enauth_admin_session"
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true").lower() == "true"
 SERVER_STARTED_MONOTONIC = time.monotonic()
@@ -119,6 +120,10 @@ async def cleanup_runtime_state(db: aiosqlite.Connection):
     await db.execute("DELETE FROM portal_sessions WHERE expires_at <= ?", (now,))
     await db.execute("DELETE FROM sessions WHERE expires_at <= ? OR COALESCE(token_expires_at, expires_at) <= ?", (now, now))
     await db.execute("DELETE FROM temp_2fa_sessions WHERE expires_at <= ?", (now,))
+    await db.execute(
+        "DELETE FROM password_reset_tokens WHERE expires_at <= ? OR used_at IS NOT NULL",
+        (now,),
+    )
     await db.execute("DELETE FROM download_tickets WHERE expires_at <= ? OR consumed_at IS NOT NULL", (now,))
     await db.execute("DELETE FROM api_idempotency_keys WHERE expires_at <= ?", (now,))
     await db.execute("DELETE FROM logs WHERE timestamp < datetime(?, '-30 days')", (now,))
@@ -3891,12 +3896,12 @@ class UpdateUserBody(BaseModel):
 
 
 class PasswordResetRequestBody(BaseModel):
-    username: str
+    username: str = Field(min_length=1, max_length=100)
 
 
 class PasswordResetVerifyBody(BaseModel):
-    token: str
-    new_password: str
+    token: str = Field(min_length=32, max_length=256)
+    new_password: str = Field(min_length=10, max_length=72)
 
 
 class CreateApiKeyBody(BaseModel):
@@ -4029,8 +4034,12 @@ async def request_password_reset(request: Request = None, body: PasswordResetReq
     user_id = user["id"]
     token = generate_session_token()
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    expires_at = future_hours(1)  # Token valid for 1 hour
+    expires_at = future_minutes(PASSWORD_RESET_TTL_MINUTES)
 
+    # Keep at most one recovery credential per account. This bounds database
+    # growth even when an attacker distributes requests across source IPs and
+    # makes issuing a new token revoke every older token immediately.
+    await db.execute("DELETE FROM password_reset_tokens WHERE user_id=?", (user_id,))
     await db.execute(
         "INSERT INTO password_reset_tokens (id, user_id, token, expires_at) VALUES (?,?,?,?)",
         (generate_uid(), user_id, token_hash, expires_at)

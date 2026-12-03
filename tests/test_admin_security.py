@@ -390,16 +390,54 @@ class AdminSecurityTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_password_reset_token_is_not_written_to_logs(self):
-        await self._create_admin_user(two_factor_enabled=0)
+        user_id, _ = await self._create_admin_user(two_factor_enabled=0)
 
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
-            result = await self.admin.request_password_reset.__wrapped__(
+            first = await self.admin.request_password_reset.__wrapped__(
                 body=self.admin.PasswordResetRequestBody(username="admin"),
                 db=db,
             )
+            async with db.execute(
+                "SELECT token,expires_at FROM password_reset_tokens WHERE user_id=?", (user_id,)
+            ) as cur:
+                first_row = await cur.fetchone()
+            second = await self.admin.request_password_reset.__wrapped__(
+                body=self.admin.PasswordResetRequestBody(username="admin"), db=db,
+            )
+            async with db.execute(
+                "SELECT token,expires_at FROM password_reset_tokens WHERE user_id=?", (user_id,)
+            ) as cur:
+                rows = await cur.fetchall()
+            self.assertIsNone(first["token"])
+            self.assertIsNone(second["token"])
+            self.assertEqual(len(rows), 1)
+            self.assertNotEqual(rows[0]["token"], first_row["token"])
 
-            self.assertIsNone(result["token"])
+            await db.execute(
+                "UPDATE password_reset_tokens SET expires_at='2000-01-01 00:00:00' WHERE user_id=?",
+                (user_id,),
+            )
+            await db.commit()
+            await self.admin.cleanup_runtime_state(db)
+            async with db.execute(
+                "SELECT COUNT(*) FROM password_reset_tokens WHERE user_id=?", (user_id,)
+            ) as cur:
+                self.assertEqual((await cur.fetchone())[0], 0)
+
+            await self.admin.request_password_reset.__wrapped__(
+                body=self.admin.PasswordResetRequestBody(username="admin"), db=db,
+            )
+            await db.execute(
+                "UPDATE password_reset_tokens SET used_at=CURRENT_TIMESTAMP WHERE user_id=?",
+                (user_id,),
+            )
+            await db.commit()
+            await self.admin.cleanup_runtime_state(db)
+            async with db.execute(
+                "SELECT COUNT(*) FROM password_reset_tokens WHERE user_id=?", (user_id,)
+            ) as cur:
+                self.assertEqual((await cur.fetchone())[0], 0)
 
         log_text = self.log_path.read_text(encoding="utf-8")
         self.assertNotIn("Password reset token for", log_text)

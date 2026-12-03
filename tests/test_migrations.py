@@ -145,6 +145,22 @@ class DatabaseMigrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("last_two_factor_step", admin_columns)
         self.assertIsNotNone(index)
 
+    async def test_password_reset_state_is_bounded_by_schema(self):
+        await self.database.init_db()
+        async with self.database.aiosqlite.connect(self.db_path) as db:
+            async with db.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND name IN "
+                "('idx_password_reset_user','idx_password_reset_expiry')"
+            ) as cur:
+                indexes = {row[0] for row in await cur.fetchall()}
+            async with db.execute("PRAGMA index_list(password_reset_tokens)") as cur:
+                index_rows = await cur.fetchall()
+        self.assertEqual(
+            indexes, {"idx_password_reset_user", "idx_password_reset_expiry"}
+        )
+        unique_by_name = {row[1]: row[2] for row in index_rows}
+        self.assertEqual(unique_by_name["idx_password_reset_user"], 1)
+
     async def test_license_query_indexes(self):
         await self.database.init_db()
         async with self.database.aiosqlite.connect(self.db_path) as db:
