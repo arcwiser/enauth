@@ -30,7 +30,7 @@ from utils.crypto import (
     license_lookup_hashes, current_license_lookup_key_id,
 )
 from utils.logger import app_log, log_action
-from utils.api_scopes import normalize_api_scopes
+from utils.api_scopes import DISCORD_INTEGRATION_SCOPES_TEXT, normalize_api_scopes
 from utils.response_signing import KEY_PATH as RESPONSE_SIGNING_KEY_PATH, response_public_key_hex, sign_response
 from utils.runtime_metrics import snapshot as runtime_metrics_snapshot
 from utils.uploads import read_build_upload, validate_release_name, validate_release_version
@@ -2398,7 +2398,7 @@ class CreateDiscordIntegrationBody(BaseModel):
 @router.get("/discord-integrations")
 async def list_discord_integrations(user=Depends(require_owner), db=Depends(get_db)):
     async with db.execute(
-        """SELECT di.id,di.app_id,di.key_prefix,di.is_active,di.last_used,di.created_at,a.name AS app_name
+        """SELECT di.id,di.app_id,di.key_prefix,di.scopes,di.is_active,di.last_used,di.created_at,a.name AS app_name
            FROM discord_integrations di JOIN applications a ON a.id=di.app_id
            ORDER BY di.created_at DESC"""
     ) as cur:
@@ -2500,16 +2500,17 @@ async def create_discord_integration(body: CreateDiscordIntegrationBody,
     integration_id = generate_uid()
     await db.execute("UPDATE discord_integrations SET is_active=0 WHERE app_id=?", (body.app_id,))
     await db.execute(
-        """INSERT INTO discord_integrations(id,app_id,key_hash,key_prefix,created_by)
-           VALUES(?,?,?,?,?)""",
-        (integration_id, body.app_id, key_hash, key_prefix, user["id"]),
+        """INSERT INTO discord_integrations(id,app_id,key_hash,key_prefix,scopes,created_by)
+           VALUES(?,?,?,?,?,?)""",
+        (integration_id, body.app_id, key_hash, key_prefix,
+         DISCORD_INTEGRATION_SCOPES_TEXT, user["id"]),
     )
     await log_action(db, "discord_integration_created", app_id=body.app_id,
                      details=f"integration={integration_id}")
     await db.commit()
     return {
         "id": integration_id, "app_id": body.app_id, "app_name": app["name"],
-        "key": raw_key, "key_prefix": key_prefix,
+        "key": raw_key, "key_prefix": key_prefix, "scopes": DISCORD_INTEGRATION_SCOPES_TEXT,
         "warning": "This key is shown once. Store it in the Discord bot configuration.",
     }
 

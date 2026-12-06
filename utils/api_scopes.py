@@ -38,6 +38,33 @@ MANAGEMENT_API_SCOPES = (
     "resellers.delete",
 )
 
+# Discord credentials are intentionally powerful within their bound application,
+# but they must not inherit unrelated owner operations such as rotating the app
+# secret or deleting the application/product catalog itself.
+DISCORD_INTEGRATION_SCOPES = (
+    "apps.read",
+    "apps.modify",
+    "products.read",
+    "products.modify",
+    "licenses.read",
+    "licenses.generate",
+    "licenses.modify",
+    "licenses.reveal",
+    "licenses.delete",
+    "logs.read",
+    "sessions.read",
+    "sessions.modify",
+    "builds.read",
+    "builds.upload",
+    "builds.delete",
+    "news.read",
+    "news.modify",
+    "news.delete",
+    "hwids.read",
+    "hwids.modify",
+)
+DISCORD_INTEGRATION_SCOPES_TEXT = ",".join(DISCORD_INTEGRATION_SCOPES)
+
 API_SCOPE_RESOURCES = frozenset(scope.split(".", 1)[0] for scope in MANAGEMENT_API_SCOPES)
 VALID_API_SCOPES = frozenset((*LEGACY_API_SCOPES, *MANAGEMENT_API_SCOPES))
 

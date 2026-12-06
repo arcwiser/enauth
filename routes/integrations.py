@@ -57,7 +57,7 @@ def require_scope(required: Optional[str] = None):
                 raise HTTPException(401, "Invalid Discord integration key")
             digest = hashlib.sha256(x_discord_key.encode("utf-8")).hexdigest()
             async with db.execute(
-                """SELECT id,app_id FROM discord_integrations
+                """SELECT id,app_id,scopes FROM discord_integrations
                    WHERE key_hash=? AND is_active=1 LIMIT 1""", (digest,)
             ) as cur:
                 row = await cur.fetchone()
@@ -71,9 +71,13 @@ def require_scope(required: Optional[str] = None):
                 request.method == "GET" and request.url.path.rstrip("/") in safe_global_gets
             ):
                 raise HTTPException(403, "Discord integrations cannot access global resources")
+            credential = {"id": row["id"], "role": "owner", "scopes": row["scopes"],
+                          "app_id": row["app_id"], "kind": "discord"}
+            if required and not has_scope(credential, required):
+                raise HTTPException(403, f"Discord integration requires {required} scope")
             await db.execute("UPDATE discord_integrations SET last_used=CURRENT_TIMESTAMP WHERE id=?", (row["id"],))
             await db.commit()
-            return {"id": row["id"], "role": "owner", "scopes": "*", "app_id": row["app_id"], "kind": "discord"}
+            return credential
         key = await require_api_key(x_api_key, db)
         if key.get("role") != "owner":
             raise HTTPException(403, "Owner API key required")

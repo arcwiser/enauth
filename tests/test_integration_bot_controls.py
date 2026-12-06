@@ -61,6 +61,7 @@ class DiscordIntegrationControlTests(unittest.IsolatedAsyncioTestCase):
 
     async def _discord_key(self):
         await importlib.import_module("migrations.0010_discord_integrations").apply(self.db)
+        await importlib.import_module("migrations.0025_scope_discord_integrations").apply(self.db)
         key = "enauth_discord_" + "d" * 43
         await self.db.execute(
             "INSERT INTO discord_integrations(id,app_id,key_hash,key_prefix) VALUES(?,?,?,?)",
@@ -208,6 +209,23 @@ class DiscordIntegrationControlTests(unittest.IsolatedAsyncioTestCase):
                 self._request("/api/integrations/apps"), None, raw, self.db,
             )
         self.assertEqual(error.exception.status_code, 401)
+
+    async def test_discord_key_cannot_use_unrelated_destructive_owner_scopes(self):
+        raw = await self._discord_key()
+        request = self._request(
+            "/api/integrations/apps/app-1/rotate-secret", "POST", app_id="app-1",
+        )
+        for scope in ("apps.secrets", "apps.delete", "products.delete"):
+            with self.subTest(scope=scope):
+                with self.assertRaises(HTTPException) as error:
+                    await integrations.require_scope(scope)(request, None, raw, self.db)
+                self.assertEqual(error.exception.status_code, 403)
+
+        for scope in ("licenses.delete", "builds.delete", "news.delete"):
+            with self.subTest(scope=scope):
+                key = await integrations.require_scope(scope)(request, None, raw, self.db)
+                self.assertEqual(key["kind"], "discord")
+                self.assertNotEqual(key["scopes"], "*")
 
     async def test_ambiguous_dual_integration_credentials_are_rejected(self):
         with self.assertRaises(HTTPException) as error:

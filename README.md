@@ -673,6 +673,9 @@ For issues and questions, please refer to the project documentation or contact t
 
 ### Unreleased
 
+- Replaced Discord integration credentials' implicit wildcard access with an
+  explicit app-bound scope set that excludes app secrets and destructive app or
+  product deletion while preserving supported bot commands.
 - Expanded integration session inventory with product names and levels, plus
   full license-key retrieval only for credentials holding `licenses.reveal`.
 - Replaced plaintext admin, tenant, reseller, portal, SDK, and temporary MFA

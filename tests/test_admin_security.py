@@ -406,11 +406,14 @@ class AdminSecurityTests(unittest.IsolatedAsyncioTestCase):
                 user={"id": user_id, "role": "owner"}, db=db,
             )
             self.assertTrue(result["key"].startswith("enauth_discord_"))
-            async with db.execute("SELECT key_hash,key_prefix,app_id FROM discord_integrations") as cur:
+            async with db.execute("SELECT key_hash,key_prefix,app_id,scopes FROM discord_integrations") as cur:
                 stored = await cur.fetchone()
         self.assertEqual(stored["app_id"], "app-discord")
         self.assertNotEqual(stored["key_hash"], result["key"])
         self.assertEqual(stored["key_hash"], __import__("hashlib").sha256(result["key"].encode()).hexdigest())
+        self.assertEqual(stored["scopes"], result["scopes"])
+        self.assertNotIn("apps.delete", stored["scopes"])
+        self.assertNotIn("apps.secrets", stored["scopes"])
 
     async def test_server_response_signature_uses_public_key_verification(self):
         import base64

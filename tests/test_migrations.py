@@ -242,6 +242,52 @@ class DatabaseMigrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(stored, hashlib.sha256(raw_token.encode("utf-8")).hexdigest())
                 self.assertNotEqual(stored, raw_token)
 
+    async def test_existing_discord_credentials_receive_restricted_scopes(self):
+        async with self.database.aiosqlite.connect(self.db_path) as db:
+            db.row_factory = self.database.aiosqlite.Row
+            await self.database._apply_schema_v1(db)
+            await self.database._apply_schema_v2(db)
+            await db.execute(
+                """CREATE TABLE discord_integrations (
+                       id TEXT PRIMARY KEY,
+                       app_id TEXT NOT NULL,
+                       key_hash TEXT NOT NULL UNIQUE,
+                       key_prefix TEXT NOT NULL,
+                       created_by TEXT,
+                       is_active INTEGER NOT NULL DEFAULT 1,
+                       last_used DATETIME,
+                       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                   )"""
+            )
+            await db.execute(
+                "INSERT INTO applications(id,name,secret_key) VALUES('app-1','App',?)",
+                ("s" * 64,),
+            )
+            await db.execute(
+                """INSERT INTO discord_integrations(id,app_id,key_hash,key_prefix)
+                   VALUES('discord-1','app-1',?,?)""",
+                ("h" * 64, "enauth_discord_test"),
+            )
+            # Simulate a database created by the original v10 migration, before
+            # Discord credentials carried explicit scopes.
+            await db.execute("PRAGMA user_version=10")
+            await db.commit()
+
+        await self.database.init_db()
+
+        async with self.database.aiosqlite.connect(self.db_path) as db:
+            db.row_factory = self.database.aiosqlite.Row
+            async with db.execute(
+                "SELECT scopes FROM discord_integrations WHERE id='discord-1'"
+            ) as cur:
+                scopes = (await cur.fetchone())["scopes"]
+        configured = set(scopes.split(","))
+        self.assertIn("licenses.generate", configured)
+        self.assertIn("sessions.modify", configured)
+        self.assertNotIn("apps.secrets", configured)
+        self.assertNotIn("apps.delete", configured)
+        self.assertNotIn("products.delete", configured)
+
     async def test_license_query_indexes(self):
         await self.database.init_db()
         async with self.database.aiosqlite.connect(self.db_path) as db:
