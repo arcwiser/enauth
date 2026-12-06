@@ -673,6 +673,9 @@ For issues and questions, please refer to the project documentation or contact t
 
 ### Unreleased
 
+- Replaced plaintext admin, tenant, reseller, portal, SDK, and temporary MFA
+  bearer tokens at rest with one-way SHA-256 digests, including an automatic
+  migration for existing sessions.
 - Stopped configured `ADMIN_PASSWORD` values from being echoed to retained
   container or platform logs during first-run owner creation.
 - Added durable timed per-account lockouts for admin, reseller, portal, and SDK

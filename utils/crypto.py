@@ -318,6 +318,11 @@ def generate_session_token() -> str:
     return secrets.token_urlsafe(64)
 
 
+def hash_session_token(token: str) -> str:
+    """Return the one-way database representation of a bearer session token."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 def generate_uid() -> str:
     return str(uuid.uuid4())
 

@@ -1,4 +1,5 @@
 import importlib
+import hashlib
 import logging
 import os
 import shutil
@@ -168,6 +169,78 @@ class DatabaseMigrationTests(unittest.IsolatedAsyncioTestCase):
                 async with db.execute(f"PRAGMA table_info({table})") as cur:
                     columns = {row[1] for row in await cur.fetchall()}
                 self.assertTrue({"login_strikes", "login_locked_until"} <= columns)
+
+    async def test_existing_bearer_session_tokens_are_hashed_during_upgrade(self):
+        plaintext = {
+            "sessions": "sdk-session-token",
+            "admin_sessions": "admin-session-token",
+            "auth_sessions": "auth-session-token",
+            "reseller_sessions": "reseller-session-token",
+            "portal_sessions": "portal-session-token",
+            "temp_2fa_sessions": "temporary-2fa-token",
+        }
+        async with self.database.aiosqlite.connect(self.db_path) as db:
+            db.row_factory = self.database.aiosqlite.Row
+            await self.database._apply_schema_v1(db)
+            await self.database._apply_schema_v2(db)
+            await db.execute(
+                "INSERT INTO admin_users(id,username,password_hash) VALUES('admin-1','admin','hash')"
+            )
+            await db.execute(
+                "INSERT INTO auth_users(id,username,password_hash) VALUES('auth-1','tenant','hash')"
+            )
+            await db.execute(
+                "INSERT INTO applications(id,name,secret_key) VALUES('app-1','App',?)",
+                ("s" * 64,),
+            )
+            await db.execute(
+                "INSERT INTO licenses(id,key,key_hash,app_id) VALUES('license-1','masked',?,'app-1')",
+                ("a" * 64,),
+            )
+            await db.execute(
+                "INSERT INTO resellers(id,username,password_hash) VALUES('reseller-1','seller','hash')"
+            )
+            await db.execute(
+                """INSERT INTO sessions(id,token,license_id,hwid,ip,app_id,expires_at)
+                   VALUES('session-1',?,'license-1',?,'127.0.0.1','app-1',datetime('now','+1 hour'))""",
+                (plaintext["sessions"], "h" * 64),
+            )
+            await db.execute(
+                """INSERT INTO admin_sessions(id,user_id,token,expires_at)
+                   VALUES('admin-session-1','admin-1',?,datetime('now','+1 hour'))""",
+                (plaintext["admin_sessions"],),
+            )
+            await db.execute(
+                """INSERT INTO auth_sessions(id,user_id,token,expires_at)
+                   VALUES('auth-session-1','auth-1',?,datetime('now','+1 hour'))""",
+                (plaintext["auth_sessions"],),
+            )
+            await db.execute(
+                """INSERT INTO reseller_sessions(id,reseller_id,token,expires_at)
+                   VALUES('reseller-session-1','reseller-1',?,datetime('now','+1 hour'))""",
+                (plaintext["reseller_sessions"],),
+            )
+            await db.execute(
+                """INSERT INTO portal_sessions(id,license_id,token,expires_at)
+                   VALUES('portal-session-1','license-1',?,datetime('now','+1 hour'))""",
+                (plaintext["portal_sessions"],),
+            )
+            await db.execute(
+                """INSERT INTO temp_2fa_sessions(id,user_id,role,token,expires_at)
+                   VALUES('temp-session-1','admin-1','owner',?,datetime('now','+5 minutes'))""",
+                (plaintext["temp_2fa_sessions"],),
+            )
+            await db.execute("PRAGMA user_version=23")
+            await db.commit()
+
+        await self.database.init_db()
+
+        async with self.database.aiosqlite.connect(self.db_path) as db:
+            for table, raw_token in plaintext.items():
+                async with db.execute(f"SELECT token FROM {table}") as cur:
+                    stored = (await cur.fetchone())[0]
+                self.assertEqual(stored, hashlib.sha256(raw_token.encode("utf-8")).hexdigest())
+                self.assertNotEqual(stored, raw_token)
 
     async def test_license_query_indexes(self):
         await self.database.init_db()

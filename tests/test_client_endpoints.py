@@ -237,10 +237,11 @@ class ClientEndpointTests(unittest.IsolatedAsyncioTestCase):
 
             async with db.execute(
                 "SELECT token, hwid, ip, expires_at FROM sessions WHERE token = ?",
-                (login_payload["token"],),
+                (self.client.hash_session_token(login_payload["token"]),),
             ) as cur:
                 session = await cur.fetchone()
             self.assertIsNotNone(session)
+            self.assertNotEqual(session["token"], login_payload["token"])
             self.assertEqual(session["ip"], "127.0.0.1")
 
             validate_req = self._encrypted_request(
@@ -355,7 +356,10 @@ class ClientEndpointTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(validate_payload["success"])
             self.assertEqual(validate_payload["message"], "SESSION_IDENTITY_MISMATCH")
 
-            async with db.execute("SELECT COUNT(*) FROM sessions WHERE token=?", (token,)) as cur:
+            async with db.execute(
+                "SELECT COUNT(*) FROM sessions WHERE token=?",
+                (self.client.hash_session_token(token),),
+            ) as cur:
                 self.assertEqual((await cur.fetchone())[0], 0)
 
     async def test_session_cannot_cross_application_boundary(self):
@@ -408,7 +412,10 @@ class ClientEndpointTests(unittest.IsolatedAsyncioTestCase):
             payload = self._decrypt_response(response, seeded["secret"])
             self.assertFalse(payload["success"])
             self.assertEqual(payload["message"], "BANNED_KEY")
-            async with db.execute("SELECT COUNT(*) FROM sessions WHERE token=?", (token,)) as cur:
+            async with db.execute(
+                "SELECT COUNT(*) FROM sessions WHERE token=?",
+                (self.client.hash_session_token(token),),
+            ) as cur:
                 self.assertEqual((await cur.fetchone())[0], 0)
 
     async def test_invalid_signature_does_not_consume_nonce(self):

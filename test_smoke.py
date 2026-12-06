@@ -4,18 +4,18 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
-import sqlite3
 from pathlib import Path
+
+import aiosqlite
 
 sys.path.insert(0, str(Path(__file__).parent))
 
 from utils.crypto import compute_signature, verify_signature, is_valid_hwid
 
 try:
-    from routes.admin import cleanup_runtime_state, TEMP_2FA_SESSIONS
+    from routes.admin import cleanup_runtime_state
 except ModuleNotFoundError:
     cleanup_runtime_state = None
-    TEMP_2FA_SESSIONS = {}
 
 
 MIN_SCHEMA = """
@@ -63,6 +63,28 @@ CREATE TABLE sessions (
     hwid TEXT NOT NULL,
     ip TEXT NOT NULL,
     app_id TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    token_expires_at TEXT
+);
+CREATE TABLE temp_2fa_sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    token TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE TABLE password_reset_tokens (
+    id TEXT PRIMARY KEY,
+    expires_at TEXT NOT NULL,
+    used_at TEXT
+);
+CREATE TABLE download_tickets (
+    id TEXT PRIMARY KEY,
+    expires_at TEXT NOT NULL,
+    consumed_at TEXT
+);
+CREATE TABLE api_idempotency_keys (
+    id TEXT PRIMARY KEY,
     expires_at TEXT NOT NULL
 );
 CREATE TABLE logs (
@@ -78,41 +100,13 @@ CREATE TABLE logs (
 """
 
 
-class _AsyncCursor:
-    def __init__(self, cursor):
-        self._cursor = cursor
-
-    async def fetchone(self):
-        return self._cursor.fetchone()
-
-    async def fetchall(self):
-        return self._cursor.fetchall()
-
-
-class _AsyncConn:
-    def __init__(self, path):
-        self._conn = sqlite3.connect(path)
-        self._conn.row_factory = sqlite3.Row
-
-    async def executescript(self, sql):
-        self._conn.executescript(sql)
-
-    async def execute(self, sql, params=()):
-        return _AsyncCursor(self._conn.execute(sql, params))
-
-    async def commit(self):
-        self._conn.commit()
-
-    async def close(self):
-        self._conn.close()
-
-
 class SmokeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         fd, path = tempfile.mkstemp(suffix=".db")
         os.close(fd)
         self.db_path = path
-        self.db = _AsyncConn(self.db_path)
+        self.db = await aiosqlite.connect(self.db_path)
+        self.db.row_factory = aiosqlite.Row
         await self.db.executescript(MIN_SCHEMA)
 
         app_id = "app-1"
@@ -152,17 +146,15 @@ class SmokeTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.db.commit()
 
-        TEMP_2FA_SESSIONS.clear()
-        TEMP_2FA_SESSIONS["temp-token"] = {
-            "user_id": "user-1",
-            "role": "owner",
-            "expires": datetime.now(timezone.utc) - timedelta(minutes=1),
-        }
+        await self.db.execute(
+            "INSERT INTO temp_2fa_sessions (id, user_id, role, token, expires_at) VALUES (?, ?, ?, ?, ?)",
+            ("temp-session", "user-1", "owner", "temp-token", "2000-01-01 00:00:00"),
+        )
+        await self.db.commit()
 
     async def asyncTearDown(self):
         await self.db.close()
         os.remove(self.db_path)
-        TEMP_2FA_SESSIONS.clear()
 
     async def test_cleanup_runtime_state_prunes_expired_records(self):
         if cleanup_runtime_state is None:
@@ -181,7 +173,8 @@ class SmokeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await cur.fetchone())[0], 0)
         async with self.db.execute("SELECT COUNT(*) FROM logs") as cur:
             self.assertEqual((await cur.fetchone())[0], 0)
-        self.assertEqual(TEMP_2FA_SESSIONS, {})
+        async with self.db.execute("SELECT COUNT(*) FROM temp_2fa_sessions") as cur:
+            self.assertEqual((await cur.fetchone())[0], 0)
 
     def test_signature_roundtrip(self):
         sig = compute_signature("secret", "payload", 123, "app")

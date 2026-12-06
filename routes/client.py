@@ -17,7 +17,7 @@ from database import get_db
 from utils.crypto import (
     encrypt_payload, decrypt_payload,
     verify_signature, compute_signature,
-    generate_session_token, generate_uid,
+    generate_session_token, generate_uid, hash_session_token,
     is_valid_hwid, hash_license_key, mask_license_key, license_lookup_hashes,
     encrypt_license_key,
     encrypt_bytes, derive_session_download_secret, derive_ticket_download_secret,
@@ -244,7 +244,7 @@ async def get_app_session(db, token: str, app_id: str, protocol: int | None = No
     async with db.execute(
         """SELECT * FROM sessions WHERE token=? AND app_id=? AND expires_at>CURRENT_TIMESTAMP
            AND COALESCE(token_expires_at, expires_at)>CURRENT_TIMESTAMP
-           AND (? IS NULL OR protocol=?)""", (token, app_id, protocol, protocol)
+           AND (? IS NULL OR protocol=?)""", (hash_session_token(token), app_id, protocol, protocol)
     ) as cur:
         return await cur.fetchone()
 
@@ -258,7 +258,7 @@ async def rotate_session_token(db, sess) -> str:
     cursor = await db.execute(
         """UPDATE sessions SET token=?, token_expires_at=?, rotated_at=CURRENT_TIMESTAMP,
            token_generation=token_generation+1 WHERE id=? AND token=?""",
-        (new_token, token_expiry_text, sess["id"], sess["token"]),
+        (hash_session_token(new_token), token_expiry_text, sess["id"], sess["token"]),
     )
     if cursor.rowcount != 1:
         await db.rollback()
@@ -762,7 +762,7 @@ async def client_login(request: Request, req: EncryptedRequest,
         """INSERT INTO sessions
            (id,token,license_id,hwid,ip,app_id,product_id,expires_at,client_version,token_expires_at,protocol,sdk_version)
            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (session_id, token, lic["id"], hwid, ip, app["id"], selected_product_id,
+        (session_id, hash_session_token(token), lic["id"], hwid, ip, app["id"], selected_product_id,
          expires, client_version, token_expires, req.protocol, sdk_version),
     )
 
@@ -815,7 +815,7 @@ async def client_heartbeat(request: Request, req: EncryptedRequest,
 
     if not sess or sess["expires_at"] < utcnow():
         if sess:
-            await db.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            await db.execute("DELETE FROM sessions WHERE token = ?", (sess["token"],))
             await db.commit()
         return enc_resp({"success": False, "message": "SESSION_EXPIRED"}, secret, req.app_id)
     if not await enforce_session_identity(db, payload, sess, app["id"], ip):
@@ -851,7 +851,7 @@ async def client_logout(request: Request, req: EncryptedRequest,
     if sess:
         if not await enforce_session_identity(db, payload, sess, app["id"], ip):
             return enc_resp({"success": False, "message": "SESSION_IDENTITY_MISMATCH"}, secret, req.app_id)
-        await db.execute("DELETE FROM sessions WHERE token = ?", (token,))
+        await db.execute("DELETE FROM sessions WHERE token = ?", (sess["token"],))
         await db.commit()
         async with db.execute("SELECT key FROM licenses WHERE id = ?", (sess["license_id"],)) as c:
             lic = await c.fetchone()

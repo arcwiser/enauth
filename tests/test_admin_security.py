@@ -132,11 +132,12 @@ class AdminSecurityTests(unittest.IsolatedAsyncioTestCase):
 
             async with db.execute(
                 "SELECT token, user_id, role FROM temp_2fa_sessions WHERE token = ?",
-                (temp_token,),
+                (self.admin.hash_session_token(temp_token),),
             ) as cur:
                 row = await cur.fetchone()
 
             self.assertIsNotNone(row)
+            self.assertNotEqual(row["token"], temp_token)
             self.assertEqual(row["user_id"], user_id)
             self.assertEqual(row["role"], "owner")
 
@@ -157,14 +158,14 @@ class AdminSecurityTests(unittest.IsolatedAsyncioTestCase):
 
             async with db.execute(
                 "SELECT COUNT(*) FROM temp_2fa_sessions WHERE token = ?",
-                (temp_token,),
+                (self.admin.hash_session_token(temp_token),),
             ) as cur:
                 remaining = (await cur.fetchone())[0]
             self.assertEqual(remaining, 0)
 
             async with db.execute(
                 "SELECT COUNT(*) FROM admin_sessions WHERE token = ?",
-                (session_token,),
+                (self.admin.hash_session_token(session_token),),
             ) as cur:
                 sessions = (await cur.fetchone())[0]
             self.assertEqual(sessions, 1)
@@ -175,11 +176,11 @@ class AdminSecurityTests(unittest.IsolatedAsyncioTestCase):
             db.row_factory = aiosqlite.Row
             await db.execute(
                 "INSERT INTO admin_sessions(id,user_id,token,expires_at) VALUES(?,?,?,?)",
-                ("expired-session", user_id, "expired-token", "2000-01-01 00:00:00"),
+                ("expired-session", user_id, self.admin.hash_session_token("expired-token"), "2000-01-01 00:00:00"),
             )
             await db.execute(
                 "INSERT INTO admin_sessions(id,user_id,token,expires_at) VALUES(?,?,?,datetime('now','+1 hour'))",
-                ("active-session", user_id, "active-token"),
+                ("active-session", user_id, self.admin.hash_session_token("active-token")),
             )
             await db.commit()
 
@@ -194,6 +195,13 @@ class AdminSecurityTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HTTPException) as expired:
                 await self.admin.require_admin(cookie_request("expired-token"), authorization=None, db=db)
             self.assertEqual(expired.exception.status_code, 401)
+            with self.assertRaises(HTTPException) as digest_replay:
+                await self.admin.require_admin(
+                    cookie_request(self.admin.hash_session_token("active-token")),
+                    authorization=None,
+                    db=db,
+                )
+            self.assertEqual(digest_replay.exception.status_code, 401)
             authenticated = await self.admin.require_admin(
                 cookie_request("active-token"), authorization=None, db=db,
             )
@@ -289,7 +297,8 @@ class AdminSecurityTests(unittest.IsolatedAsyncioTestCase):
                     )
                 self.assertEqual(rejected.exception.status_code, 401)
                 async with db.execute(
-                    "SELECT failed_attempts FROM temp_2fa_sessions WHERE token=?", (token,)
+                    "SELECT failed_attempts FROM temp_2fa_sessions WHERE token=?",
+                    (self.admin.hash_session_token(token),),
                 ) as cur:
                     challenge = await cur.fetchone()
                 if attempt_number < self.admin.MAX_2FA_ATTEMPTS:
@@ -331,7 +340,8 @@ class AdminSecurityTests(unittest.IsolatedAsyncioTestCase):
             ) as cur:
                 self.assertEqual((await cur.fetchone())[0], 1)
             async with db.execute(
-                "SELECT COUNT(*) FROM temp_2fa_sessions WHERE token=?", (second,)
+                "SELECT COUNT(*) FROM temp_2fa_sessions WHERE token=?",
+                (self.admin.hash_session_token(second),),
             ) as cur:
                 self.assertEqual((await cur.fetchone())[0], 0)
             async with db.execute(
@@ -621,7 +631,10 @@ class AdminSecurityTests(unittest.IsolatedAsyncioTestCase):
                 body=self.admin.LoginBody(username="seller", password="Password123!"), db=db,
             )
             self.assertTrue(result["token"])
-            async with db.execute("SELECT 1 FROM reseller_sessions WHERE token=?", (result["token"],)) as cur:
+            async with db.execute(
+                "SELECT 1 FROM reseller_sessions WHERE token=?",
+                (self.admin.hash_session_token(result["token"]),),
+            ) as cur:
                 self.assertIsNotNone(await cur.fetchone())
 
     async def test_admin_reseller_and_portal_logins_use_timed_account_lockouts(self):

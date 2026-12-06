@@ -24,7 +24,7 @@ from database import DB_PATH, get_db
 from routes.client import limiter
 from utils.crypto import (
     generate_license_key, generate_app_secret,
-    generate_session_token, generate_uid,
+    generate_session_token, generate_uid, hash_session_token,
     hash_password, verify_password_constant_time,
     hash_license_key, mask_license_key, encrypt_license_key, display_license_key, encrypt_bytes,
     license_lookup_hashes, current_license_lookup_key_id,
@@ -203,12 +203,13 @@ async def require_admin(request: Request,
         token = authorization[7:]
     if not token:
         raise HTTPException(401, "Unauthorized")
+    token_hash = hash_session_token(token)
 
     async with db.execute(
         """SELECT au.* FROM admin_sessions s
            JOIN admin_users au ON au.id = s.user_id
            WHERE s.token = ? AND s.expires_at > ?""",
-        (token, utcnow()),
+        (token_hash, utcnow()),
     ) as cur:
         user = await cur.fetchone()
     if user:
@@ -220,7 +221,7 @@ async def require_admin(request: Request,
         """SELECT u.* FROM auth_sessions s
            JOIN auth_users u ON u.id = s.user_id
            WHERE s.token = ? AND s.expires_at > ?""",
-        (token, utcnow()),
+        (token_hash, utcnow()),
     ) as cur:
         user = await cur.fetchone()
 
@@ -400,7 +401,7 @@ async def create_temp_2fa_session(db: aiosqlite.Connection, user_id: str, role: 
     token = secrets.token_hex(32)
     await db.execute(
         "INSERT INTO temp_2fa_sessions (id, user_id, role, token, expires_at) VALUES (?, ?, ?, ?, ?)",
-        (generate_uid(), user_id, role, token, future_minutes(TEMP_2FA_TTL_MINUTES)),
+        (generate_uid(), user_id, role, hash_session_token(token), future_minutes(TEMP_2FA_TTL_MINUTES)),
     )
     await db.commit()
     return token
@@ -463,7 +464,7 @@ async def admin_login(response: Response, request: Request = None, body: LoginBo
     token = generate_session_token()
     await db.execute(
         "INSERT INTO admin_sessions (id, user_id, token, expires_at) VALUES (?, ?, ?, ?)",
-        (generate_uid(), user["id"], token, future_hours(ADMIN_SESSION_HOURS)),
+        (generate_uid(), user["id"], hash_session_token(token), future_hours(ADMIN_SESSION_HOURS)),
     )
     await db.commit()
     set_admin_cookie(response, token)
@@ -588,9 +589,10 @@ async def disable_two_factor(request: Request = None, body: TwoFactorEnableBody 
 async def verify_two_factor(response: Response, request: Request = None, body: TwoFactorVerifyBody = None, db: aiosqlite.Connection = Depends(get_db)):
     if body is None:
         raise HTTPException(400, "Invalid request")
+    temp_token_hash = hash_session_token(body.temp_token)
     async with db.execute(
         "SELECT * FROM temp_2fa_sessions WHERE token = ?",
-        (body.temp_token,),
+        (temp_token_hash,),
     ) as cur:
         sess = await cur.fetchone()
 
@@ -598,7 +600,7 @@ async def verify_two_factor(response: Response, request: Request = None, body: T
         raise HTTPException(401, "Invalid or expired temporary session.")
 
     if sess["expires_at"] <= utcnow():
-        await db.execute("DELETE FROM temp_2fa_sessions WHERE token = ?", (body.temp_token,))
+        await db.execute("DELETE FROM temp_2fa_sessions WHERE token = ?", (temp_token_hash,))
         await db.commit()
         raise HTTPException(401, "Temporary login session expired.")
 
@@ -608,7 +610,7 @@ async def verify_two_factor(response: Response, request: Request = None, body: T
 
     if (not user or user["two_factor_enabled"] != 1
             or not user["two_factor_secret"]):
-        await db.execute("DELETE FROM temp_2fa_sessions WHERE token=?", (body.temp_token,))
+        await db.execute("DELETE FROM temp_2fa_sessions WHERE token=?", (temp_token_hash,))
         await db.commit()
         raise HTTPException(401, "Invalid or expired temporary session.")
 
@@ -617,15 +619,15 @@ async def verify_two_factor(response: Response, request: Request = None, body: T
         updated = await db.execute(
             """UPDATE temp_2fa_sessions SET failed_attempts=failed_attempts+1
                WHERE token=? AND expires_at>? AND failed_attempts<?""",
-            (body.temp_token, utcnow(), MAX_2FA_ATTEMPTS),
+            (temp_token_hash, utcnow(), MAX_2FA_ATTEMPTS),
         )
         async with db.execute(
-            "SELECT failed_attempts FROM temp_2fa_sessions WHERE token=?", (body.temp_token,)
+            "SELECT failed_attempts FROM temp_2fa_sessions WHERE token=?", (temp_token_hash,)
         ) as cur:
             attempt = await cur.fetchone()
         locked = updated.rowcount != 1 or not attempt or attempt["failed_attempts"] >= MAX_2FA_ATTEMPTS
         if locked:
-            await db.execute("DELETE FROM temp_2fa_sessions WHERE token=?", (body.temp_token,))
+            await db.execute("DELETE FROM temp_2fa_sessions WHERE token=?", (temp_token_hash,))
         await log_action(
             db, "2fa_challenge_failed",
             details=(f"user_id={sess['user_id']}; attempts="
@@ -644,7 +646,7 @@ async def verify_two_factor(response: Response, request: Request = None, body: T
         (current_step, user["id"], current_step),
     )
     if consumed_step.rowcount != 1:
-        await db.execute("DELETE FROM temp_2fa_sessions WHERE token=?", (body.temp_token,))
+        await db.execute("DELETE FROM temp_2fa_sessions WHERE token=?", (temp_token_hash,))
         await log_action(db, "2fa_code_replay_blocked", details=f"user_id={user['id']}")
         await db.commit()
         raise HTTPException(401, "Invalid verification code.")
@@ -654,7 +656,7 @@ async def verify_two_factor(response: Response, request: Request = None, body: T
     consumed = await db.execute(
         """DELETE FROM temp_2fa_sessions
            WHERE token=? AND expires_at>? AND failed_attempts<?""",
-        (body.temp_token, utcnow(), MAX_2FA_ATTEMPTS),
+        (temp_token_hash, utcnow(), MAX_2FA_ATTEMPTS),
     )
     if consumed.rowcount != 1:
         await db.rollback()
@@ -662,7 +664,7 @@ async def verify_two_factor(response: Response, request: Request = None, body: T
     token = generate_session_token()
     await db.execute(
         "INSERT INTO admin_sessions (id, user_id, token, expires_at) VALUES (?, ?, ?, ?)",
-        (generate_uid(), user["id"], token, future_hours(ADMIN_SESSION_HOURS)),
+        (generate_uid(), user["id"], hash_session_token(token), future_hours(ADMIN_SESSION_HOURS)),
     )
     await db.commit()
     set_admin_cookie(response, token)
@@ -1432,7 +1434,7 @@ async def reseller_signin(request: Request, body: LoginBody, db: aiosqlite.Conne
     token = generate_session_token()
     await db.execute(
         "INSERT INTO reseller_sessions (id, reseller_id, token, expires_at) VALUES (?, ?, ?, ?)",
-        (generate_uid(), reseller["id"], token, future_hours(ADMIN_SESSION_HOURS)),
+        (generate_uid(), reseller["id"], hash_session_token(token), future_hours(ADMIN_SESSION_HOURS)),
     )
     await db.commit()
     return {"token": token, "reseller_id": reseller["id"], "username": reseller["username"], "balance": reseller["balance"]}
@@ -1447,7 +1449,7 @@ async def require_reseller(authorization: Optional[str] = Header(None),
         """SELECT r.* FROM reseller_sessions rs
            JOIN resellers r ON r.id = rs.reseller_id
            WHERE rs.token = ? AND rs.expires_at > ? AND r.is_active = 1""",
-        (token, utcnow()),
+        (hash_session_token(token), utcnow()),
     ) as cur:
         reseller = await cur.fetchone()
     if not reseller:
@@ -4947,7 +4949,7 @@ async def portal_login(request: Request = None, body: PortalLoginBody = None, db
     token = generate_session_token()
     await db.execute(
         "INSERT INTO portal_sessions (id, license_id, token, expires_at) VALUES (?, ?, ?, ?)",
-        (generate_uid(), lic["id"], token, future_hours(8)),
+        (generate_uid(), lic["id"], hash_session_token(token), future_hours(8)),
     )
     # Reset strikes on successful login
     await clear_login_failures(db, "licenses", lic["id"])
@@ -4960,11 +4962,11 @@ async def require_portal_user(authorization: Optional[str] = Header(None),
         raise HTTPException(401, "Unauthorized")
     token = authorization[7:]
     async with db.execute(
-        """SELECT l.*, a.name as app_name, ps.token as session_token FROM portal_sessions ps
+        """SELECT l.*, a.name as app_name FROM portal_sessions ps
            JOIN licenses l ON l.id = ps.license_id
            JOIN applications a ON a.id = l.app_id
            WHERE ps.token = ? AND ps.expires_at > ?""",
-         (token, utcnow()),
+         (hash_session_token(token), utcnow()),
     ) as cur:
         lic = await cur.fetchone()
     if not lic:
