@@ -1774,16 +1774,29 @@ async def delete_license(app_id: str, identifier: str, _key=Depends(require_scop
 @router.get("/apps/{app_id}/sessions")
 async def sessions(app_id: str, limit: int = 25, _key=Depends(require_scope("sessions.read")), db=Depends(get_db)):
     await require_app(db, app_id)
+    can_reveal = has_scope(_key, "licenses.reveal")
+    ciphertext_field = ", l.key_ciphertext AS license_key_ciphertext" if can_reveal else ""
     async with db.execute(
-        """SELECT s.id, s.ip, s.hwid, s.last_heartbeat, s.expires_at, l.key AS license_key
-           FROM sessions s JOIN licenses l ON l.id = s.license_id
+        f"""SELECT s.id, s.ip, s.hwid, s.last_heartbeat, s.expires_at,
+                   s.product_id, p.name AS product_name, p.level AS product_level,
+                   l.key AS license_key{ciphertext_field}
+           FROM sessions s
+           JOIN licenses l ON l.id = s.license_id
+           LEFT JOIN products p ON p.id = s.product_id AND p.app_id = s.app_id
            WHERE s.app_id = ? ORDER BY s.last_heartbeat DESC LIMIT ?""",
         (app_id, max(1, min(limit, 50))),
     ) as cur:
         rows = [dict(row) for row in await cur.fetchall()]
-    if not has_scope(_key, "licenses.reveal"):
-        for row in rows:
+    for row in rows:
+        if can_reveal:
+            stored_key = row["license_key"]
+            row["license_key"] = display_license_key(
+                stored_key, row.pop("license_key_ciphertext", None)
+            )
+            row["license_key_revealed"] = row["license_key"] != stored_key
+        else:
             row["license_key"] = mask_license_key(row["license_key"])
+            row["license_key_revealed"] = False
     return rows
 
 

@@ -472,6 +472,32 @@ class DiscordIntegrationControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(details["notes"], "API managed")
         self.assertEqual(details["metadata"]["customer"], "example")
 
+    async def test_session_inventory_includes_level_and_reveals_keys_only_with_scope(self):
+        await self.db.execute(
+            """INSERT INTO sessions(id,token,license_id,hwid,ip,app_id,product_id,expires_at)
+               VALUES('session-inventory','stored-token','license-1',?,'127.0.0.1','app-1',
+                      'product-1',datetime('now','+1 hour'))""",
+            ("a" * 64,),
+        )
+        await self.db.commit()
+
+        masked = await integrations.sessions(
+            "app-1", 25, {"id": "session-reader", "scopes": "sessions.read"}, self.db,
+        )
+        self.assertEqual(masked[0]["license_key"], mask_license_key(self.keys[0]))
+        self.assertFalse(masked[0]["license_key_revealed"])
+        self.assertEqual(masked[0]["product_id"], "product-1")
+        self.assertEqual(masked[0]["product_name"], "One")
+        self.assertEqual(masked[0]["product_level"], "one")
+
+        revealed = await integrations.sessions(
+            "app-1", 25,
+            {"id": "session-auditor", "scopes": "sessions.read,licenses.reveal"},
+            self.db,
+        )
+        self.assertEqual(revealed[0]["license_key"], self.keys[0])
+        self.assertTrue(revealed[0]["license_key_revealed"])
+
     async def test_license_update_rejects_hwid_limit_below_current_bindings(self):
         await self.db.execute("UPDATE licenses SET max_hwids=3 WHERE id='license-1'")
         await self.db.executemany(

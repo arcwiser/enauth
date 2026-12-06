@@ -673,6 +673,8 @@ For issues and questions, please refer to the project documentation or contact t
 
 ### Unreleased
 
+- Expanded integration session inventory with product names and levels, plus
+  full license-key retrieval only for credentials holding `licenses.reveal`.
 - Replaced plaintext admin, tenant, reseller, portal, SDK, and temporary MFA
   bearer tokens at rest with one-way SHA-256 digests, including an automatic
   migration for existing sessions.
