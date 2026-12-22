@@ -380,9 +380,14 @@ Check:
   Maintenance, Updating, Delayed, or Offline.
 - Use **Licenses → Products** to add, remove, extend, pause, or resume one product
   entitlement without changing the other products on that license.
-- Files are private in the customer portal unless the owner explicitly enables
-  **Allow customers to download this file**. Downloads may be restricted to licenses
-  that own one selected product. Existing files remain private after upgrading.
+- App Files defaults to **Loader only**. Leave **Also allow downloads from the
+  customer portal** unchecked, or choose **Make loader only** on an existing file.
+  Customers cannot list or directly download that file in the portal.
+- Use the file's exact **Internal Name** with `client.DownloadFile(name)` after
+  login. For a product restriction, select that product by ID or level at login.
+  Private downloads require protocol 2 and SDK 2.2.0 or newer for encrypted,
+  one-use tickets. Rebuild with the current SDK to get the optional update fix.
+  The **Mark as secret** tag does not control access.
 - The customer portal displays owned products, separate expiration dates, service status,
   compensation received, and the configured HWID-reset cooldown.
 - Resellers sign in from the main login page using **Reseller Sign In**.

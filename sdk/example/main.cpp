@@ -47,8 +47,10 @@ int main() {
     const std::string appId = OBFUSCATE("REPLACE_WITH_APPLICATION_ID");
     const std::string appVersion = OBFUSCATE("1.0.0");
     const std::string responsePublicKey = OBFUSCATE("REPLACE_WITH_RESPONSE_SIGNING_PUBLIC_KEY");
+    // For a restricted file, select its product by ID or level at login.
     const std::string productId = OBFUSCATE("");
     const std::string productLevel = OBFUSCATE("");
+    // Use the exact internal name from App Files. Leave portal downloads off.
     const std::string downloadName = OBFUSCATE("");
     const std::string loaderName = OBFUSCATE("loader.exe");
     const std::string loaderVersion = OBFUSCATE("1.0.0");
@@ -57,11 +59,6 @@ int main() {
     if (appId == "REPLACE_WITH_APPLICATION_ID" ||
         responsePublicKey == "REPLACE_WITH_RESPONSE_SIGNING_PUBLIC_KEY") {
         std::cerr << "Configure the application ID and response-signing public key in main.cpp before building.\n";
-        return 2;
-    }
-
-    if (productId.empty() != productLevel.empty()) {
-        std::cerr << "Set both ENAUTH_PRODUCT_ID and ENAUTH_PRODUCT_LEVEL, or neither.\n";
         return 2;
     }
 
@@ -111,6 +108,10 @@ int main() {
         client.Logout();
         return 0;
     }
+    if (!client.IsLoggedIn()) {
+        std::cerr << "Session lost while checking for loader updates.\n";
+        return 1;
+    }
 
     std::cout << "Authenticated and session verified successfully.\n";
     std::cout << "License expires: " << (login.expires_at.empty() ? "Lifetime" : login.expires_at) << '\n';
@@ -127,14 +128,15 @@ int main() {
     if (!downloadName.empty()) {
         auto fileData = client.DownloadFile(downloadName);
         if (fileData.empty()) {
-            std::cerr << "Protected download failed or returned no data.\n";
-        } else {
-            std::cout << "Verified session-bound payload loaded in memory ("
-                      << fileData.size() << " bytes).\n";
-            // Consume the protected payload directly from memory here. Do not
-            // write decrypted bytes to disk. Wipe them as soon as processing ends.
-            SecureZeroMemory(fileData.data(), fileData.size());
+            std::cerr << "Protected download failed. Check the internal name and product access.\n";
+            client.Logout();
+            return 1;
         }
+        std::cout << "Verified session-bound payload loaded in memory ("
+                  << fileData.size() << " bytes).\n";
+        // Consume the protected payload directly from memory here. Do not
+        // write decrypted bytes to disk. Wipe them as soon as processing ends.
+        SecureZeroMemory(fileData.data(), fileData.size());
     }
 
     std::atomic<bool> sessionLost{false};

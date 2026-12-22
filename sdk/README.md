@@ -89,15 +89,25 @@ client.StopHeartbeatThread();
 
 ### 5. Download Files
 
+Keep private files set to **Loader only** in App Files. After a successful login
+and session validation, use the exact **Internal Name**. If you limited the file
+to a product, pass its ID to `client.Login(licenseKey, productId)` or its level to
+`client.Login(licenseKey, "", productLevel)`. The example uses `downloadName` for
+the private file and `loaderName` for the optional updater. A missing update
+leaves the session available for the file download.
+
 ```cpp
-// Download a file from the server
 std::vector<unsigned char> fileData = client.DownloadFile("config.json");
-if (!fileData.empty()) {
-    // Process file data
-}
+if (fileData.empty()) return;
+// Use the verified bytes in memory, then clear them.
+SecureZeroMemory(fileData.data(), fileData.size());
 ```
 
-SDK 2.6 downloads are returned only in an authenticated AES-256-GCM envelope derived
+Private files require protocol 2 and SDK 2.2.0 or later. The server issues a
+one-use ticket that expires after 60 seconds by default. The ticket expiry
+limits redemption time. It cannot erase bytes already delivered to a client.
+
+The SDK accepts downloads only in an authenticated AES-256-GCM envelope derived
 from the one-use ticket, current rotating session token, device HWID, and exact
 file ID. `DownloadFile` verifies the signed server response and SHA-256 digest,
 requires the name, file ID, release version, file type, and digest to match the

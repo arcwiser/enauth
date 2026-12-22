@@ -28,6 +28,7 @@ from utils.crypto import (
 
 MODULES_TO_RESET = [
     "database",
+    "routes.admin",
     "routes.client",
     "utils.logger",
     "utils.response_signing",
@@ -234,6 +235,7 @@ class ClientEndpointTests(unittest.IsolatedAsyncioTestCase):
             login_payload = self._decrypt_response(login_resp, seeded["secret"])
             self.assertTrue(login_payload["success"])
             self.assertIn("token", login_payload)
+            self.assertIsInstance(login_payload["variables"], str)
 
             async with db.execute(
                 "SELECT token, hwid, ip, expires_at FROM sessions WHERE token = ?",
@@ -270,6 +272,18 @@ class ClientEndpointTests(unittest.IsolatedAsyncioTestCase):
             )
             heartbeat_payload = self._decrypt_response(heartbeat_resp, seeded["secret"])
             self.assertTrue(heartbeat_payload["success"])
+
+            # Even an explicitly enabled legacy session cannot fetch private files.
+            private_req = self._encrypted_request(
+                seeded["app_id"], seeded["secret"],
+                {"token": login_payload["token"], "hwid": "a" * 64, "name": "payload.bin"},
+            )
+            private_resp = await self.client.client_download.__wrapped__(fake_request, private_req, db)
+            private = self._decrypt_response(private_resp, seeded["secret"])
+            self.assertEqual(private["message"], "CLIENT_UPDATE_REQUIRED")
+            self.assertNotIn("data", private)
+            await db.execute("UPDATE app_files SET portal_visible=1 WHERE id=?", (seeded["file_id"],))
+            await db.commit()
 
             download_req = self._encrypted_request(
                 seeded["app_id"],
@@ -823,6 +837,7 @@ class ClientEndpointTests(unittest.IsolatedAsyncioTestCase):
     async def _login_v2(self, db, seeded, **extra):
         return await self._call_v2(db, seeded, "login", {
             "version": "1.0.0", "license_key": seeded["license_key"], "hwid": "d" * 64,
+            "sdk_version": "2.7.1",
             **extra,
         })
 
@@ -836,6 +851,77 @@ class ClientEndpointTests(unittest.IsolatedAsyncioTestCase):
             "token": ticket["token"], "hwid": "d" * 64, "name": "payload.bin",
             "ticket": ticket["ticket"],
         })
+
+    async def test_private_file_works_through_sdk_only_for_selected_product(self):
+        admin = importlib.import_module("routes.admin")
+        seeded = await self._seed_app()
+        lic = {"id": seeded["license_id"], "app_id": seeded["app_id"]}
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute("INSERT INTO products(id,app_id,name,level) VALUES('pro',?,'Pro','pro')",
+                             (seeded["app_id"],))
+            await db.execute("INSERT INTO license_products(id,license_id,product_id) VALUES('ent',?,'pro')",
+                             (lic["id"],))
+            await db.execute("UPDATE app_files SET portal_visible=1, is_secret=1, product_id='pro'")
+            await db.execute("INSERT INTO variables(id,name,value,is_secret) VALUES('v','mode','demo',0)")
+            await db.commit()
+            self.assertEqual(len(await admin.portal_list_files(lic=lic, db=db)), 1)
+            await admin.update_file_visibility(
+                seeded["file_id"], admin.FileVisibilityBody(portal_visible=False),
+                user={"role": "owner"}, db=db,
+            )
+            unscoped = await self._login_v2(db, seeded)
+            denied = await self._ticket_v2(db, seeded, unscoped["token"])
+            self.assertEqual(denied["message"], "PRODUCT_NOT_AUTHORIZED")
+            self.assertNotIn("ticket", denied)
+
+            login = await self._login_v2(db, seeded, product_id="pro")
+            self.assertEqual(login["variables"], {"mode": "demo"})
+            missing_update = await self._call_v2(db, seeded, "download_ticket", {
+                "token": login["token"], "hwid": "d" * 64, "name": "loader.exe",
+            })
+            self.assertEqual(missing_update["message"], "FILE_NOT_FOUND")
+            ticket = await self._ticket_v2(db, seeded, login["token"])
+            self.assertTrue(ticket["success"])
+            download = await self._download_v2(db, seeded, ticket)
+            self.assertEqual(download["encryption"], "AES-256-GCM-TICKET-v2")
+            secret = derive_ticket_download_secret(
+                ticket["ticket"], ticket["token"], "d" * 64, seeded["file_id"]
+            )
+            self.assertEqual(decrypt_bytes(download["data"], secret), b"hello world")
+            self.assertEqual(await admin.portal_list_files(lic=lic, db=db), [])
+            with self.assertRaises(HTTPException) as hidden:
+                await admin.portal_download_file(seeded["file_id"], lic=lic, db=db)
+            self.assertEqual(hidden.exception.status_code, 404)
+            history = await admin.portal_history(lic=lic, db=db)
+            self.assertEqual([item["type"] for item in history], ["entitlement"])
+            async with db.execute("SELECT source FROM file_download_events") as cur:
+                self.assertEqual([row["source"] for row in await cur.fetchall()], ["sdk"])
+
+            ticket = await self._ticket_v2(db, seeded, download["token"])
+            await db.execute("UPDATE products SET is_active=0 WHERE id='pro'")
+            await db.commit()
+            revoked = await self._download_v2(db, seeded, ticket)
+            self.assertEqual(revoked["message"], "LEVEL_NOT_ALLOWED")
+            self.assertNotIn("data", revoked)
+
+    async def test_private_file_rejects_legacy_ticket_envelope_even_after_visibility_change(self):
+        seeded = await self._seed_app()
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            login = await self._login_v2(db, seeded, sdk_version="2.1.0")
+            denied = await self._ticket_v2(db, seeded, login["token"])
+            self.assertEqual(denied["message"], "SDK_UPDATE_REQUIRED")
+            self.assertNotIn("ticket", denied)
+            await db.execute("UPDATE app_files SET portal_visible=1")
+            await db.commit()
+            ticket = await self._ticket_v2(db, seeded, login["token"])
+            self.assertTrue(ticket["success"])
+            await db.execute("UPDATE app_files SET portal_visible=0")
+            await db.commit()
+            denied = await self._download_v2(db, seeded, ticket)
+            self.assertEqual(denied["message"], "SDK_UPDATE_REQUIRED")
+            self.assertNotIn("data", denied)
 
     async def test_v2_session_cannot_downgrade_to_legacy_download(self):
         seeded = await self._seed_app()
@@ -858,6 +944,7 @@ class ClientEndpointTests(unittest.IsolatedAsyncioTestCase):
                              ("private-product", seeded["app_id"], "Private", "private"))
             await db.commit()
             cases = (
+                ("UPDATE download_tickets SET expires_at='2000-01-01 00:00:00'", (), "INVALID_DOWNLOAD_TICKET"),
                 ("UPDATE app_files SET available_until='2000-01-01 00:00:00'", (), "FILE_NOT_FOUND"),
                 ("UPDATE app_files SET available_from='2099-01-01 00:00:00'", (), "FILE_NOT_FOUND"),
                 ("INSERT INTO app_file_products(file_id,product_id) VALUES(?,?)",

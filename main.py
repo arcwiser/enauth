@@ -186,8 +186,7 @@ async def security_middleware(request: Request, call_next):
     response.headers["X-Request-ID"] = request_id
     response.headers["X-Response-Time-Ms"] = f"{elapsed_ms:.2f}"
     response.headers["Server-Timing"] = f"app;dur={elapsed_ms:.2f}"
-    if (request.url.path.startswith("/api/client/download") or
-            request.url.path.startswith("/api/integrations")):
+    if request.url.path.startswith(("/api/client/download", "/api/admin/portal/", "/api/integrations")):
         response.headers["Cache-Control"] = "no-store, private, max-age=0"
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"

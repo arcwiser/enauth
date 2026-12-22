@@ -266,6 +266,10 @@ async def rotate_session_token(db, sess) -> str:
     return new_token
 
 
+def uses_ticket_encryption(sess) -> bool:
+    return sess["protocol"] == 2 and version_at_least(sess["sdk_version"] or "", "2.2.0")
+
+
 async def resolve_download_file(db, app_id: str, name: str, sess, file_id: str | None = None):
     async with db.execute(
         """SELECT f.* FROM app_files f
@@ -284,6 +288,10 @@ async def resolve_download_file(db, app_id: str, name: str, sess, file_id: str |
         allowed_products.add(row["product_id"])
     if allowed_products and sess["product_id"] not in allowed_products:
         return None, "PRODUCT_NOT_AUTHORIZED"
+    # Private files must never use the ticketless or unencrypted compatibility
+    # paths. Check both when issuing a ticket and when redeeming it.
+    if row["portal_visible"] != 1 and not uses_ticket_encryption(sess):
+        return None, "CLIENT_UPDATE_REQUIRED" if sess["protocol"] == 1 else "SDK_UPDATE_REQUIRED"
     if row["download_limit"]:
         async with db.execute(
             "SELECT COUNT(*) FROM file_download_events WHERE file_id=? AND license_id=?",
@@ -359,7 +367,7 @@ async def enforce_active_authorization(db, sess, app, ip: str) -> str | None:
                       p.required_client_version, p.blocked_client_versions, p.version_kill_switch
                FROM products p
                JOIN license_products lp ON lp.product_id=p.id AND lp.license_id=?
-               WHERE p.id=? AND p.app_id=?""",
+               WHERE p.id=? AND p.app_id=? AND p.is_active=1""",
             (sess["license_id"], sess["product_id"], app["id"]),
         ) as cur:
             entitlement = await cur.fetchone()
@@ -617,7 +625,7 @@ async def client_login(request: Request, req: EncryptedRequest,
                       p.id AS product_id, p.is_paused, p.pause_reason,
                       p.required_client_version, p.blocked_client_versions, p.version_kill_switch
                FROM license_products lp JOIN products p ON p.id=lp.product_id
-               WHERE lp.license_id = ? AND lp.product_id = ? AND p.app_id = ?""",
+               WHERE lp.license_id = ? AND lp.product_id = ? AND p.app_id = ? AND p.is_active=1""",
             (lic["id"], product_id, app["id"]),
         ) as cur:
             entitlement = await cur.fetchone()
@@ -633,7 +641,7 @@ async def client_login(request: Request, req: EncryptedRequest,
                       p.required_client_version, p.blocked_client_versions, p.version_kill_switch
                FROM license_products lp
                JOIN products p ON lp.product_id = p.id
-               WHERE lp.license_id = ? AND LOWER(p.level) = ? AND p.app_id = ?""",
+               WHERE lp.license_id = ? AND LOWER(p.level) = ? AND p.app_id = ? AND p.is_active=1""",
             (lic["id"], level, app["id"]),
         ) as cur:
             entitlement = await cur.fetchone()
@@ -788,7 +796,7 @@ async def client_login(request: Request, req: EncryptedRequest,
         "token":       token,
         "expires_at":  expires,
         "license_key": license_key,
-        "variables":   json.dumps(variables),
+        "variables":   variables if req.protocol == 2 else json.dumps(variables),
         "minimum_sdk_version": sdk_policy["minimum_version"] if sdk_policy else None,
         "recommended_sdk_version": sdk_policy["recommended_version"] if sdk_policy else None,
         "upgrade_message": sdk_policy["upgrade_message"] if sdk_policy else None,
@@ -1012,13 +1020,12 @@ async def client_download(request: Request, req: EncryptedRequest,
         if failure:
             return enc_resp({"success": False, "message": failure}, secret, req.app_id)
 
-    if req.protocol == 2 and version_at_least(sess["sdk_version"] or "", "2.2.0"):
+    if uses_ticket_encryption(sess):
         download_secret = derive_ticket_download_secret(ticket, token, sess["hwid"], row["id"])
         content_b64 = encrypt_bytes(row["content"], download_secret)
         content_encryption = "AES-256-GCM-TICKET-v2"
     elif req.protocol == 2:
-        # Compatibility path for already-deployed protocol-2 clients. New SDKs
-        # negotiate the authenticated ticket envelope above automatically.
+        # Compatibility for older clients is limited to portal-visible files.
         content_b64 = base64.b64encode(row["content"]).decode("ascii")
         content_encryption = "TLS-SIGNED-SESSION-v2"
     else:

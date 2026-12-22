@@ -592,6 +592,36 @@ class AdminSecurityTests(unittest.IsolatedAsyncioTestCase):
                 await self.admin.portal_download_file("mapped-file", lic=lic, db=db)
             self.assertEqual(paused.exception.status_code, 404)
 
+    async def test_portal_visibility_preserves_sdk_product_mappings(self):
+        owner = {"role": "owner"}
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute("INSERT INTO applications(id,name,secret_key) VALUES('app','App',?)", ("s" * 64,))
+            for product in ("one", "two", "three"):
+                await db.execute("INSERT INTO products(id,app_id,name,level) VALUES(?,'app',?,?)",
+                                 (product, product, product))
+            await db.execute("INSERT INTO app_files(id,app_id,name,content) VALUES('f','app','config.json',?)",
+                             (b"{}",))
+            await db.executemany("INSERT INTO app_file_products(file_id,product_id) VALUES('f',?)",
+                                 [("one",), ("two",)])
+            await db.commit()
+
+            for visible in (True, False):
+                await self.admin.update_file_visibility(
+                    "f", self.admin.FileVisibilityBody(portal_visible=visible), user=owner, db=db,
+                )
+                file, = await self.admin.list_files(user=owner, db=db)
+                self.assertEqual(file["portal_visible"], visible)
+                self.assertEqual(set(file["product_name"].split(", ")), {"one", "two"})
+
+            await self.admin.update_file_visibility(
+                "f", self.admin.FileVisibilityBody(portal_visible=False, product_id="three"),
+                user=owner, db=db,
+            )
+            file, = await self.admin.list_files(user=owner, db=db)
+            self.assertEqual(file["product_id"], "three")
+            self.assertEqual(file["product_name"], "three")
+
     async def test_public_status_does_not_expose_application_secrets(self):
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row

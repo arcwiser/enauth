@@ -4580,7 +4580,10 @@ async def list_files(app_id: Optional[str] = None, search: Optional[str] = None,
     owner_id = auth_owner_id(user)
     sql = """SELECT f.id, f.app_id, f.name, f.is_secret, f.portal_visible, f.product_id,
                     f.created_at, f.release_version, f.is_revoked, f.revoked_at, f.revoke_reason,
-                    a.name as app_name, p.name as product_name
+                    a.name as app_name,
+                    COALESCE((SELECT group_concat(mapped.name, ', ')
+                              FROM app_file_products afp JOIN products mapped ON mapped.id=afp.product_id
+                              WHERE afp.file_id=f.id), p.name) AS product_name
              FROM app_files f 
              JOIN applications a ON a.id = f.app_id
              LEFT JOIN products p ON p.id=f.product_id"""
@@ -4676,7 +4679,7 @@ class RevokeBuildBody(BaseModel):
 async def update_file_visibility(file_id: str, body: FileVisibilityBody,
                                  user=Depends(require_admin), db=Depends(get_db)):
     owner_id = auth_owner_id(user)
-    sql = """SELECT f.app_id FROM app_files f JOIN applications a ON a.id=f.app_id WHERE f.id=?"""
+    sql = """SELECT f.app_id,f.product_id FROM app_files f JOIN applications a ON a.id=f.app_id WHERE f.id=?"""
     args = [file_id]
     if owner_id:
         sql += " AND a.owner_user_id=?"; args.append(owner_id)
@@ -4684,12 +4687,19 @@ async def update_file_visibility(file_id: str, body: FileVisibilityBody,
         file_row = await cur.fetchone()
     if not file_row:
         raise HTTPException(404, "File not found")
-    if body.product_id:
-        async with db.execute("SELECT 1 FROM products WHERE id=? AND app_id=?", (body.product_id, file_row["app_id"])) as cur:
-            if not await cur.fetchone():
-                raise HTTPException(404, "Product not found for this app")
-    await db.execute("UPDATE app_files SET portal_visible=?, product_id=? WHERE id=?",
-                     (1 if body.portal_visible else 0, body.product_id, file_id))
+    # A portal toggle must preserve the SDK's product restrictions, including
+    # multi-product builds whose single product_id is NULL.
+    if "product_id" in body.model_fields_set and body.product_id != file_row["product_id"]:
+        if body.product_id is not None:
+            async with db.execute("SELECT 1 FROM products WHERE id=? AND app_id=?", (body.product_id, file_row["app_id"])) as cur:
+                if not await cur.fetchone():
+                    raise HTTPException(404, "Product not found for this app")
+        await db.execute("UPDATE app_files SET product_id=? WHERE id=?", (body.product_id, file_id))
+        await db.execute("DELETE FROM app_file_products WHERE file_id=?", (file_id,))
+        if body.product_id is not None:
+            await db.execute("INSERT INTO app_file_products(file_id,product_id) VALUES(?,?)",
+                             (file_id, body.product_id))
+    await db.execute("UPDATE app_files SET portal_visible=? WHERE id=?", (int(body.portal_visible), file_id))
     await db.commit()
     return {"ok": True}
 
@@ -5111,11 +5121,12 @@ async def portal_history(lic=Depends(require_portal_user), db: aiosqlite.Connect
     async with db.execute(
         """SELECT e.downloaded_at AS timestamp,'download' AS type,f.name AS description
            FROM file_download_events e JOIN app_files f ON f.id=e.file_id
-           WHERE e.license_id=? ORDER BY e.downloaded_at DESC LIMIT 50""", (lic["id"],)
+           WHERE e.license_id=? AND f.portal_visible=1
+           ORDER BY e.downloaded_at DESC LIMIT 50""", (lic["id"],)
     ) as cur:
         downloads = rows_to_list(await cur.fetchall())
     async with db.execute(
-        """SELECT created_at AS timestamp,'entitlement' AS type,
+        """SELECT lp.created_at AS timestamp,'entitlement' AS type,
                   p.name || ' (' || p.level || ')' AS description
            FROM license_products lp JOIN products p ON p.id=lp.product_id
            WHERE lp.license_id=? ORDER BY lp.created_at DESC""", (lic["id"],)

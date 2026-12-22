@@ -962,15 +962,23 @@ bool Client::AutoUpdateLoader(const std::string& name, const std::string& curren
         const std::string endpoint = OBFUSCATE("/api/client/download-ticket");
         std::string nonce;
         std::string response = DecryptResponse(Post(endpoint, BuildRequest(payload, nonce)), endpoint, nonce);
+        SecureZeroMemory(token.data(), token.size());
+        SecureZeroMemory(hwid.data(), hwid.size());
+        // A file-level denial issues no ticket and leaves the session token unchanged.
+        if (!JsonBool(response, OBFUSCATE("success"))) {
+            const auto reason = JsonGet(response, OBFUSCATE("message"));
+            if (reason != "FILE_NOT_FOUND" && reason != "PRODUCT_NOT_AUTHORIZED" &&
+                reason != "DOWNLOAD_LIMIT_REACHED")
+                ClearSessionState();
+            return false;
+        }
         std::string rotatedToken = JsonGet(response, OBFUSCATE("token"));
         std::string latestVersion = JsonGet(response, OBFUSCATE("version"));
         std::string fileType = JsonGet(response, OBFUSCATE("file_type"));
         if (rotatedToken.empty() || rotatedToken.size() > MAX_SESSION_TOKEN_BYTES)
             throw std::runtime_error("Invalid rotated token");
         EncryptStore(m_enc_token, rotatedToken);
-        SecureZeroMemory(token.data(), token.size());
-        SecureZeroMemory(hwid.data(), hwid.size());
-        if (!JsonBool(response, OBFUSCATE("success")) || fileType != OBFUSCATE("loader") ||
+        if (fileType != OBFUSCATE("loader") ||
             latestVersion.empty() || latestVersion == currentVersion) return false;
 
         std::vector<unsigned char> update = DownloadFile(name);
