@@ -5,6 +5,19 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>EnAuth — API Keys</title>
   <link rel="stylesheet" href="css/style.css">
+  <style>
+    .modal-overlay:not(.open) { visibility: hidden; }
+    .modal-body .form-group:last-child { margin-bottom: 0; }
+    .form-row .form-group { flex-basis: 144px; }
+    .key-scopes { min-width: 150px; max-width: 240px; overflow-wrap: anywhere; }
+    .key-actions { white-space: nowrap; }
+    #show-key { flex: 1; min-width: 0; }
+    @media (max-width: 480px) {
+      .modal-header, .modal-body { padding: 16px 20px; }
+      .modal-footer { padding: 12px 20px; }
+      .modal-body > :not(:last-child) { margin-bottom: 14px; }
+    }
+  </style>
 </head>
 <body>
 <div class="layout">
@@ -17,83 +30,94 @@
     <div class="content">
       <div class="card">
         <div style="font-weight:700;margin-bottom:12px">Your API Keys</div>
-        <p style="color:var(--text3);font-size:13px;margin-bottom:16px">
+        <p style="color:var(--text-dim);font-size:13px;margin-bottom:16px">
           API keys allow external applications to access the EnAuth API. Use the <code>X-API-Key</code> header to authenticate requests.
         </p>
-        <table class="table">
-          <thead>
-            <tr>
-              <th>Name</th>
-              <th>Scopes</th>
-              <th>App binding</th>
-              <th>Usage</th>
-              <th>Status</th>
-              <th>Last Used</th>
-              <th>Expires</th>
-              <th>Created</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody id="api-keys-tbody">
-            <tr class="loading-row"><td colspan="9"><span class="spinner"></span></td></tr>
-          </tbody>
-        </table>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Scopes</th>
+                <th>App binding</th>
+                <th>Usage</th>
+                <th>Status</th>
+                <th>Last Used</th>
+                <th>Expires</th>
+                <th>Created</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="api-keys-tbody">
+              <tr class="loading-row"><td colspan="9"><span class="spinner"></span></td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   </div>
 </div>
 
 <!-- Create API Key Modal -->
-<div id="create-modal" class="modal">
-  <div class="modal-content">
+<div id="create-modal" class="modal-overlay">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="create-title">
     <div class="modal-header">
-      <h3>Create API Key</h3>
-      <button class="modal-close" onclick="closeModal('create-modal')">&times;</button>
+      <h3 class="modal-title" id="create-title">Create API Key</h3>
+      <button class="modal-close" aria-label="Close" onclick="closeModal('create-modal')">&times;</button>
     </div>
     <div class="modal-body">
       <div class="form-group">
-        <label class="form-label">Name</label>
+        <label class="form-label" for="create-name">Name</label>
         <input class="input" id="create-name" type="text" placeholder="e.g., Production App">
       </div>
       <div class="form-group">
-        <label class="form-label">Scopes</label>
+        <label class="form-label" for="create-scopes">Scopes</label>
         <input class="input" id="create-scopes" value="apps.read,licenses.generate" placeholder="apps.read,licenses.generate">
-        <div style="font-size:12px;color:var(--text3);margin-top:6px">Comma-separated. Examples: <code>licenses.generate</code>, <code>licenses.reveal</code>, <code>apps.modify</code>, <code>builds.delete</code>. Use <code>admin</code> only for full access.</div>
+        <div style="font-size:12px;color:var(--text-dim);margin-top:6px">Separate scopes with commas, e.g. <code>licenses.generate</code>, <code>licenses.reveal</code>, <code>apps.modify</code>, <code>builds.delete</code>. Use <code>admin</code> only for full access.</div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label" for="create-expires">Expires in days</label>
+          <input class="input" id="create-expires" type="number" placeholder="Never">
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="create-rate-limit">Requests per minute</label>
+          <input class="input" id="create-rate-limit" type="number" min="1" max="10000" placeholder="No limit">
+        </div>
       </div>
       <div class="form-group">
-        <label class="form-label">Expires (days, optional)</label>
-        <input class="input" id="create-expires" type="number" placeholder="Leave empty for no expiration">
+        <label class="form-label" for="create-app">Restrict to application</label>
+        <select class="select" id="create-app"><option value="">All applications</option></select>
       </div>
       <div class="form-group">
-        <label class="form-label">Requests per minute (optional)</label>
-        <input class="input" id="create-rate-limit" type="number" min="1" max="10000" placeholder="Leave empty for no per-key limit">
+        <label class="form-label" for="create-ips">Allowed IPs/CIDRs</label>
+        <textarea class="input" id="create-ips" rows="3" placeholder="One per line, e.g. 203.0.113.10 or 10.0.0.0/24"></textarea>
+        <div style="font-size:12px;color:var(--text-dim);margin-top:6px">Leave empty to allow any source IP. Restrict production integrations whenever possible.</div>
       </div>
-      <div class="form-group"><label class="form-label">Restrict to application</label><select class="select" id="create-app"><option value="">All applications</option></select></div>
-      <div class="form-group"><label class="form-label">Allowed IPs/CIDRs</label><textarea class="input" id="create-ips" rows="3" placeholder="One per line, e.g. 203.0.113.10 or 10.0.0.0/24"></textarea><div style="font-size:12px;color:var(--text3);margin-top:6px">Leave empty to allow any source IP. Restrict production integrations whenever possible.</div></div>
     </div>
     <div class="modal-footer">
-      <button class="btn btn-secondary" onclick="closeModal('create-modal')">Cancel</button>
+      <button class="btn btn-ghost" onclick="closeModal('create-modal')">Cancel</button>
       <button class="btn btn-primary" onclick="createApiKey()">Create</button>
     </div>
   </div>
 </div>
 
 <!-- Show API Key Modal -->
-<div id="show-modal" class="modal">
-  <div class="modal-content">
+<div id="show-modal" class="modal-overlay">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="show-title">
     <div class="modal-header">
-      <h3>API Key Created</h3>
-      <button class="modal-close" onclick="closeModal('show-modal')">&times;</button>
+      <h3 class="modal-title" id="show-title">API Key Created</h3>
+      <button class="modal-close" aria-label="Close" onclick="closeModal('show-modal')">&times;</button>
     </div>
     <div class="modal-body">
-      <p style="color:var(--text3);margin-bottom:12px">
+      <p style="color:var(--text-dim);margin-bottom:12px">
         Copy this key now. You won't be able to see it again.
       </p>
       <div class="form-group">
-        <label class="form-label">API Key</label>
+        <label class="form-label" for="show-key">API Key</label>
         <div style="display:flex;gap:8px">
-          <input class="input mono" id="show-key" type="text" readonly style="flex:1">
-          <button class="btn btn-secondary" onclick="copyKey()">Copy</button>
+          <input class="input mono" id="show-key" type="text" readonly>
+          <button class="btn btn-outline" onclick="copyKey()">Copy</button>
         </div>
       </div>
     </div>
@@ -119,20 +143,20 @@
       tbody.innerHTML = keys.map(k => `
         <tr>
           <td>${escapeHtml(k.name)}</td>
-          <td><code style="font-size:11px">${escapeHtml(k.scopes)}</code></td>
+          <td class="key-scopes"><code style="font-size:11px">${escapeHtml(k.scopes).replaceAll(",", ",<wbr>")}</code></td>
           <td>${escapeHtml(k.app_name||'All apps')}<div class="mono" style="font-size:10px;color:var(--text3)">${escapeHtml(k.allowed_ips||'Any IP')}</div></td>
           <td>${Number(k.usage_count||0).toLocaleString()}<div class="mono" style="font-size:10px;color:var(--text3)">${escapeHtml(k.last_ip||'Never used')}</div><div style="font-size:10px;color:var(--text3)">${k.rate_limit_per_minute?`${Number(k.rate_limit_per_minute).toLocaleString()}/min`:'Unlimited'}</div></td>
           <td>
-            <span class="badge ${k.is_active ? 'badge-green' : 'badge-red'}">
+            <span class="badge ${k.is_active ? 'badge-active' : 'badge-banned'}">
               ${k.is_active ? 'Active' : 'Inactive'}
             </span>
           </td>
           <td>${k.last_used ? formatDate(k.last_used) : 'Never'}</td>
           <td>${k.expires_at ? formatDate(k.expires_at) : 'Never'}</td>
           <td>${formatDate(k.created_at)}</td>
-          <td>
+          <td class="key-actions">
             <button class="btn btn-outline btn-sm" onclick="rotateApiKey('${k.id}')">Rotate</button>
-            <button class="btn btn-ghost" style="padding:4px 8px;font-size:12px" onclick="deleteApiKey('${k.id}')">Delete</button>
+            <button class="btn btn-ghost btn-sm" onclick="deleteApiKey('${k.id}')">Delete</button>
           </td>
         </tr>
       `).join("");
@@ -173,6 +197,7 @@
 
       closeModal("create-modal");
       document.getElementById("show-key").value = result.key;
+      document.getElementById("show-title").textContent = "API Key Created";
       openModal("show-modal");
       loadApiKeys();
     } catch (err) {
@@ -196,7 +221,7 @@
     try {
       const result = await API.rotateApiKey(id);
       document.getElementById("show-key").value = result.key;
-      document.querySelector("#show-modal h3").textContent = "API Key Rotated";
+      document.getElementById("show-title").textContent = "API Key Rotated";
       openModal("show-modal");
       loadApiKeys();
     } catch (err) {
