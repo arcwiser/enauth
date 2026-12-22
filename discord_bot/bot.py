@@ -17,10 +17,8 @@ load_dotenv()
 TOKEN = os.environ["DISCORD_BOT_TOKEN"]
 FERNET = Fernet(os.environ["BOT_CONFIG_KEY"].encode())
 DB_PATH = os.getenv("BOT_DB_PATH", "bot-config.db")
-ALLOWED_ROLE_ID_TEXT = os.getenv("BOT_ALLOWED_ROLE_ID", "").strip()
-if not ALLOWED_ROLE_ID_TEXT.isdigit():
-    raise RuntimeError("BOT_ALLOWED_ROLE_ID must be set to a Discord role ID")
-ALLOWED_ROLE_ID = int(ALLOWED_ROLE_ID_TEXT)
+ADMIN_ROLE_REQUIRED = "You need a role with the Administrator permission in this server."
+SETUP_REQUIRED = "This server is not configured. Run /setup with a role that grants Administrator."
 logger = logging.getLogger("enauth.discord_bot")
 
 
@@ -88,7 +86,7 @@ def parse_duration(value: str):
 async def api(interaction: discord.Interaction, method: str, path: str, **kwargs):
     config = get_config(interaction.guild_id)
     if not config:
-        raise RuntimeError("This server is not configured. The server owner must run /setup.")
+        raise RuntimeError(SETUP_REQUIRED)
     server, _, api_key = config
     headers = kwargs.pop("headers", {})
     headers["X-Discord-Key"] = api_key
@@ -105,31 +103,22 @@ async def api(interaction: discord.Interaction, method: str, path: str, **kwargs
 def configured_app(interaction: discord.Interaction):
     config = get_config(interaction.guild_id)
     if not config:
-        raise RuntimeError("This server is not configured. The server owner must run /setup.")
+        raise RuntimeError(SETUP_REQUIRED)
     return config[1]
 
 
 def has_bot_access(interaction: discord.Interaction) -> bool:
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
         return False
-    return any(role.id == ALLOWED_ROLE_ID for role in interaction.user.roles)
-
-
-def detected_role_ids(interaction: discord.Interaction) -> str:
-    if not isinstance(interaction.user, discord.Member):
-        return "Discord did not resolve your account as a server member"
-    role_ids = [str(role.id) for role in interaction.user.roles if not role.is_default()]
-    return ", ".join(role_ids) if role_ids else "none"
+    # Guild owners have implicit permissions even without an Administrator role.
+    return any(role.permissions.administrator for role in interaction.user.roles)
 
 
 async def require_keygen(interaction: discord.Interaction):
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
         raise app_commands.CheckFailure("Commands can only be used inside a Discord server.")
     if not has_bot_access(interaction):
-        raise app_commands.CheckFailure(
-            f"Required role ID: `{ALLOWED_ROLE_ID}`\n"
-            f"Role IDs Discord detected on your account: `{detected_role_ids(interaction)}`"
-        )
+        raise app_commands.CheckFailure(ADMIN_ROLE_REQUIRED)
     return True
 
 
@@ -143,9 +132,7 @@ class SetupModal(discord.ui.Modal, title="Connect EnAuth"):
 
     async def on_submit(self, interaction: discord.Interaction):
         if not has_bot_access(interaction):
-            await interaction.response.send_message(
-                f"You need the configured bot role (`{ALLOWED_ROLE_ID}`) to configure the bot.", ephemeral=True
-            )
+            await interaction.response.send_message(ADMIN_ROLE_REQUIRED, ephemeral=True)
             return
         server = str(self.server_url).rstrip("/")
         if not server.startswith("https://") or not str(self.api_key).startswith("enauth_discord_"):
@@ -228,7 +215,7 @@ async def help_command(interaction: discord.Interaction):
 Use `/upload` for the normal guided path. Use `/uploadbuild` only when you need
 advanced channel, platform, visibility, or replacement controls.
 
-Every operational command requires the configured Discord role."""
+Every command requires a role with the Administrator permission in this server."""
     await interaction.response.send_message(commands_text, ephemeral=True)
 
 
@@ -268,8 +255,11 @@ class DangerConfirmView(discord.ui.View):
         self.action = action
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.requester_id or not has_bot_access(interaction):
+        if interaction.user.id != self.requester_id:
             await interaction.response.send_message("This confirmation belongs to another authorized user.", ephemeral=True)
+            return False
+        if not has_bot_access(interaction):
+            await interaction.response.send_message(ADMIN_ROLE_REQUIRED, ephemeral=True)
             return False
         return True
 
@@ -402,6 +392,8 @@ async def keyhistory(interaction: discord.Interaction, key: str, limit: app_comm
 
 
 async def product_choices(interaction: discord.Interaction, current: str):
+    if not has_bot_access(interaction):
+        return []
     try:
         item = await api(interaction, "GET", f"/api/integrations/apps/{configured_app(interaction)}")
     except Exception:
@@ -447,9 +439,7 @@ class AddProductSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         if not has_bot_access(interaction):
-            await interaction.response.send_message(
-                f"You need the configured bot role (`{ALLOWED_ROLE_ID}`).", ephemeral=True
-            )
+            await interaction.response.send_message(ADMIN_ROLE_REQUIRED, ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True)
         result = await api(
@@ -709,14 +699,16 @@ async def resumeapp(interaction: discord.Interaction, compensation: str = "0h", 
 @keygen
 async def config(interaction: discord.Interaction):
     server, app_id, _ = get_config(interaction.guild_id)
-    await interaction.response.send_message(f"Server: `{server}`\nApp: `{app_id}`\nRequired role ID: `{ALLOWED_ROLE_ID}`", ephemeral=True)
+    await interaction.response.send_message(
+        f"Server: `{server}`\nApp: `{app_id}`\nRequired role permission: `Administrator`", ephemeral=True
+    )
 
 
 @bot.tree.command(description="Show your bot authorization")
 @keygen
 async def whoami(interaction: discord.Interaction):
     await interaction.response.send_message(
-        f"Authorized as {interaction.user.mention} with role ID `{ALLOWED_ROLE_ID}`.", ephemeral=True
+        f"Authorized as {interaction.user.mention} through a role with the Administrator permission.", ephemeral=True
     )
 
 

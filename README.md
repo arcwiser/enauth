@@ -115,8 +115,9 @@ HTTPS origin and keep `COOKIE_SECURE=true` in production.
 The optional bot in `discord_bot/` provides private slash commands for
 licenses, sessions, builds, news, variables, logs, and HWID bans. Create its
 app-bound, separately revocable key from the owner-only **Discord bot** panel,
-invite the bot from that same page, then use the key with `/setup`. The key is
-shown once and encrypted at rest by the bot. See
+invite the bot from that same page, then use the key with `/setup`. All commands
+require a role with the **Administrator** permission in that Discord server.
+The key is shown once and encrypted at rest by the bot. See
 `discord_bot/README.md` for installation instructions.
 
 Then open:

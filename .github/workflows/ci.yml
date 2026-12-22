@@ -18,7 +18,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install -r requirements.txt -r discord_bot/requirements.txt
 
       - name: Reject unresolved merge conflicts
         shell: pwsh
@@ -37,3 +37,6 @@ jobs:
 
       - name: Run tests
         run: python -m unittest discover -s tests -v
+
+      - name: Test Discord bot permissions
+        run: python -m unittest discord_bot.test_access -v
