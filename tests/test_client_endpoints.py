@@ -235,6 +235,7 @@ class ClientEndpointTests(unittest.IsolatedAsyncioTestCase):
             login_payload = self._decrypt_response(login_resp, seeded["secret"])
             self.assertTrue(login_payload["success"])
             self.assertIn("token", login_payload)
+            self.assertEqual(login_payload["license_expires_at"], "2099-12-31 23:59:59")
             self.assertIsInstance(login_payload["variables"], str)
 
             async with db.execute(
@@ -243,6 +244,7 @@ class ClientEndpointTests(unittest.IsolatedAsyncioTestCase):
             ) as cur:
                 session = await cur.fetchone()
             self.assertIsNotNone(session)
+            self.assertEqual(login_payload["expires_at"], session["expires_at"])
             self.assertNotEqual(session["token"], login_payload["token"])
             self.assertEqual(session["ip"], "127.0.0.1")
 
@@ -622,6 +624,27 @@ class ClientEndpointTests(unittest.IsolatedAsyncioTestCase):
             })
             response = await self.client.client_login.__wrapped__(fake_request, req, db)
             self.assertEqual(self._decrypt_response(response, seeded["secret"])["message"], "ENTITLEMENT_PAUSED")
+
+    async def test_login_returns_license_expiry_independently_of_product_and_session(self):
+        seeded = await self._seed_app()
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute("INSERT INTO products(id,app_id,name,level) VALUES('pro',?,'Pro','pro')",
+                             (seeded["app_id"],))
+            await db.execute(
+                """INSERT INTO license_products(id,license_id,product_id,expires_at)
+                   VALUES('ent',?,'pro','2099-06-01 00:00:00')""", (seeded["license_id"],)
+            )
+            for expiry, expected in (("2099-01-23 16:22:31", "2099-01-23 16:22:31"), (None, "lifetime")):
+                with self.subTest(expiry=expiry):
+                    await db.execute("UPDATE licenses SET expires_at=? WHERE id=?",
+                                     (expiry, seeded["license_id"]))
+                    await db.commit()
+                    login = await self._login_v2(db, seeded, product_id="pro")
+                    self.assertTrue(login["success"])
+                    self.assertEqual(login["license_expires_at"], expected)
+                    session = await self.client.get_app_session(db, login["token"], seeded["app_id"])
+                    self.assertEqual(login["expires_at"], session["expires_at"])
 
     async def test_protocol_v2_login_validate_and_download_without_app_secret(self):
         seeded = await self._seed_app()
